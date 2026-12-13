@@ -3,6 +3,7 @@ import pickle
 import shlex
 import argparse
 import itertools
+from time import monotonic
 import numpy as np
 import networkx as nx
 
@@ -168,8 +169,6 @@ def generate_network(pg: Pangenome, tree: Tree, guide_dict: dict = None, new_str
 
     G = nx.Graph()
     para_dict = defaultdict(list)
-    nodes = []
-    edges = []
 
     member2node = {}
     orth_identity_tree: nx.DiGraph = tree.orth_identity_tree
@@ -186,9 +185,10 @@ def generate_network(pg: Pangenome, tree: Tree, guide_dict: dict = None, new_str
                 _strain = int(each_gene.split(':')[0])
                 _has_new = bool(
                     new_strain_indices and _strain in new_strain_indices)
-                nodes.append((each_gene, {'length': falen, 'members': set([
-                    each_gene]), 'strains': set([_strain]), 'has_para': False, 'has_new': _has_new, 'repre_nodes': [each_gene]}))
-                member2node.update({each_gene: each_gene})
+                G.add_node(each_gene, length=falen, members={each_gene},
+                           strains={_strain}, has_para=False, has_new=_has_new,
+                           repre_nodes=[each_gene])
+                member2node[each_gene] = each_gene
         else:
             member2node.update(
                 {_: node for _ in orth_identity_tree.nodes[node]['members']})
@@ -196,10 +196,9 @@ def generate_network(pg: Pangenome, tree: Tree, guide_dict: dict = None, new_str
             _strains = orth_identity_tree.nodes[node]['strains']
             _has_new = bool(
                 new_strain_indices and _strains.intersection(new_strain_indices))
-            nodes.append(
-                (node, {'length': falen, 'members': orth_identity_tree.nodes[node]['members'], 'strains': _strains, 'has_para': False, 'has_new': _has_new, 'repre_nodes': [node]}))
+            G.add_node(node, length=falen, members=orth_identity_tree.nodes[node]['members'],
+                       strains=_strains, has_para=False, has_new=_has_new, repre_nodes=[node])
             split_result_map[node].append(node)
-    G.add_nodes_from(nodes)
     del pg.falen
     logger.info(f'---- Connecting adjacent nodes as the backbone edges...')
     for strain_index in tqdm(pg.strain_dict.keys(), unit=' edge', desc=tqdm_.step(3), disable=pg.disable_tqdm):
@@ -211,9 +210,9 @@ def generate_network(pg: Pangenome, tree: Tree, guide_dict: dict = None, new_str
                 for gene_index in range(1, gene_count):
                     curr_gene = f'{strain_index}:{contig_index}:{gene_index}'
                     repre_curr_gene = member2node[curr_gene]
-                    edges.append((repre_prev_gene, repre_curr_gene))
+                    G.add_edge(repre_prev_gene, repre_curr_gene)
                     repre_prev_gene = repre_curr_gene
-    G.add_edges_from(edges)
+    del member2node
 
     logger.info(
         f'---- Attempting to split potential paralogous genes based on synteny...')
@@ -368,51 +367,54 @@ def get_pan_clust(G: nx.Graph, pg: Pangenome, tree: Tree, clust):
 
 def similarity_partition(tree: Tree, G: nx.Graph, nodes, search_distance, pre_compute, pre_changed_nodes):
     nodes = list(nodes)
-    real_nodes = set()
-    node_distances = {}  # record the distance
-
+    node_distances = {}
+    # G is undirected and immutable during this call. For large groups,
+    # reuse neighbor sets for one- and two-hop hits, without populating
+    # pre_compute (only failed searches should change that cache).
+    neighbors = None
+    if len(nodes) >= 32 and search_distance >= 2:
+        neighbors = {v: set(G[v]) for v in nodes}
+    # Recheck both endpoints in the original pair order. A failed search
+    # updates the cache for a, which can change the next pair's decision.
     for a, b in itertools.combinations(nodes, 2):
-        has_changed = False
-        if a in pre_compute:
-            path = pre_compute[a]
-            if set(path).intersection(pre_changed_nodes):
+        if pre_changed_nodes:
+            if a in pre_compute and not pre_compute[a].isdisjoint(pre_changed_nodes):
                 del pre_compute[a]
-                has_changed = True
-        else:
-            has_changed = True
-
-        if b in pre_compute:
-            path = pre_compute[b]
-            if set(path).intersection(pre_changed_nodes):
+            if b in pre_compute and not pre_compute[b].isdisjoint(pre_changed_nodes):
                 del pre_compute[b]
-                has_changed = True
-        else:
-            has_changed = True
-
-        if not has_changed:
+        if a in pre_compute and b in pre_compute:
             continue
+        if neighbors is not None:
+            if b in neighbors[a]:
+                if G.degree(a) > 1 or G.degree(b) > 1:
+                    node_distances[(a, b)] = 2
+                continue
+            if not neighbors[a].isdisjoint(neighbors[b]):
+                # A shared neighbor necessarily has degree >= 2. Distances
+                # in this function count vertices, including both endpoints.
+                node_distances[(a, b)] = 3
+                continue
         a_adj, path = shortest_path_length_with_max_length(
             G, a, b, {}, search_distance)
         if path:
             for each_node in path:
                 if G.has_node(each_node) and G.degree(each_node) > 1:
-                    real_nodes.add((a, b))
                     node_distances[(a, b)] = len(path)
                     break
         else:
-            pre_compute.update({a: set.union(*a_adj.values())})
-    if not real_nodes:
+            pre_compute[a] = set.union(*a_adj.values())
+    del neighbors
+    if not node_distances:
         return [], []
-    data = []
-    row_ind = []
-    col_ind = []
-    for (a, b) in real_nodes:
-        data.append(1)
-        row_ind.append(nodes.index(a))
-        col_ind.append(nodes.index(b))
-    csr = csr_matrix((data, (row_ind, col_ind)),
+    # Component membership only requires connectivity. Avoid a second
+    # collection of all pairs and a linear nodes.index() scan per endpoint.
+    index = {node: i for i, node in enumerate(nodes)}
+    row_ind = np.fromiter((index[a] for a, _ in node_distances), dtype=np.intp)
+    col_ind = np.fromiter((index[b] for _, b in node_distances), dtype=np.intp)
+    csr = csr_matrix((np.ones(len(row_ind), dtype=bool), (row_ind, col_ind)),
                      shape=(len(nodes), len(nodes)))
-    num_components, labels = ccomps(csr, directed=False)
+    _, labels = ccomps(csr, directed=False)
+    del index, row_ind, col_ind, csr
 
     # A dictionary that maps each label to the nodes that belong to it
     components = defaultdict(list)
@@ -531,8 +533,17 @@ def merge_by_similarity(G: nx.Graph, pg: Pangenome, tree: Tree, fast: bool = Fal
 
             logger.trace(
                 f'Process {len(exists_nodes)} nodes in {main_nodes} with search distance {search_distance}...')
+            if len(exists_nodes) >= 1000:
+                size = len(exists_nodes)
+                logger.info(f'Merge round {iter_count}: {size} nodes, '
+                            f'{size * (size - 1) // 2} possible pairs')
+            started = monotonic()
             need_merge_nodes, merge_node_attr = similarity_partition(
                 tree, G, exists_nodes, search_distance, pre_compute, pre_changed_nodes)
+            elapsed = monotonic() - started
+            if elapsed >= 30:
+                logger.info(f'Similarity partition: {len(exists_nodes)} nodes, '
+                            f'{len(need_merge_nodes)} candidate groups in {elapsed:.1f}s')
             logger.trace(f'Found {len(need_merge_nodes)} merge candidates...')
 
             if not need_merge_nodes:

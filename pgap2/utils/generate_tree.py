@@ -4,8 +4,6 @@ import networkx as nx
 
 from loguru import logger
 from tqdm import tqdm
-from functools import partial
-from concurrent.futures import ThreadPoolExecutor
 
 from pgap2.lib.tree import Tree
 from pgap2.utils.supply import run_command
@@ -94,6 +92,41 @@ def process_lines(lines, ID: int = 0, LD: int = 0.7, AL: float = 0, AS: float = 
         if qseqid != sseqid:
             edges.append((qseqid, sseqid, pident))
     return result, edges
+
+
+def _stream_alignment(source, filtered, graph, *, ID, LD, AL, AS,
+                      batch_bytes=4 * 1024 * 1024):
+    """Keep only one batch of text and edge tuples in addition to the graph.
+
+    Preserve input order: duplicate or reversed hits overwrite the previous
+    weight in the undirected graph. Self hits still go to the MCL input.
+    """
+    # NetworkX stores endpoint keys per adjacency dict. Reuse the same
+    # string across neighbors instead of retaining two parsed IDs per hit.
+    ids = {node: node for node in graph}
+    with open(source) as reader, open(filtered, 'w') as writer:
+        while batch := reader.readlines(batch_bytes):
+            kept, edges = process_lines(batch, ID=ID, LD=LD, AL=AL, AS=AS)
+            writer.writelines(kept)
+            graph.add_weighted_edges_from(
+                (ids.setdefault(u, u), ids.setdefault(v, v), weight)
+                for u, v, weight in edges)
+            del batch, kept, edges
+
+
+def _append_previous_alignment(new_alignment_result, previous_dir):
+    # The incremental aligner already wrote the new hits to this file.
+    # Opening it again in write mode would truncate the DIAMOND hits.
+    prev_alignment_result = os.path.join(
+        previous_dir, os.path.basename(new_alignment_result))
+    logger.info('- Merging new alignment with previous alignment results...')
+    if os.path.exists(prev_alignment_result):
+        if os.path.samefile(prev_alignment_result, new_alignment_result):
+            raise ValueError("Previous and new alignment files must be distinct")
+        with open(prev_alignment_result) as src, open(new_alignment_result, 'a') as dst:
+            shutil.copyfileobj(src, dst)
+    else:
+        logger.warning(f'Previous alignment result not found: {prev_alignment_result}')
 
 
 def load_cdhit_result(output_file_clstr: str) -> dict:
@@ -259,10 +292,10 @@ def run_incremental_alignment(new_file: str, prev_file: str, outdir: str, thread
         with open(merged_result, 'w') as out_fh:
             # Read new vs new
             with open(new_vs_new_result, 'r') as fh:
-                out_fh.write(fh.read())
+                shutil.copyfileobj(fh, out_fh)
             # Read new vs prev
             with open(new_vs_prev_result, 'r') as fh:
-                out_fh.write(fh.read())
+                shutil.copyfileobj(fh, out_fh)
 
         return merged_result
 
@@ -297,10 +330,10 @@ def run_incremental_alignment(new_file: str, prev_file: str, outdir: str, thread
         with open(merged_result, 'w') as out_fh:
             # Read new vs new
             with open(new_vs_new_result, 'r') as fh:
-                out_fh.write(fh.read())
+                shutil.copyfileobj(fh, out_fh)
             # Read new vs prev
             with open(new_vs_prev_result, 'r') as fh:
-                out_fh.write(fh.read())
+                shutil.copyfileobj(fh, out_fh)
 
         return merged_result
 
@@ -399,35 +432,11 @@ def generate_tree(input_file, orth_list: list, outdir: str, coverage: float, eva
     alignment_result = run_alignment(
         input_file=input_file, outdir=outdir, threads=threads, evalue=evalue, aligner=aligner, max_targets=max_targets)
     logger.info(f'- Loading the ortholog node distance graph...')
-    edges = []
     filtered_alignment_result = f'{outdir}/{aligner}.filtered.result'
-
-    with open(alignment_result, 'r') as f:
-        lines = f.readlines()
-
-    # split the lines into chunks for parallel processing
-    num_threads = threads
-    chunk_size = len(lines) // num_threads
-    chunks = [lines[i:i + chunk_size]
-              for i in range(0, len(lines), chunk_size)]
-
-    with ThreadPoolExecutor(max_workers=num_threads) as executor:
-        results = executor.map(
-            partial(process_lines, ID=ID, LD=LD, AL=AL, AS=AS), chunks)
-
-    # collect all results
-    final_lines = []
-    edges = []
-    for result, edge in results:
-        final_lines.extend(result)
-        edges.extend(edge)
-
-    with open(filtered_alignment_result, 'w') as fh:
-        fh.writelines(final_lines)
-
     G = nx.Graph()
-    G.add_nodes_from(mydict.keys())
-    G.add_weighted_edges_from(edges)
+    G.add_nodes_from(mydict)
+    _stream_alignment(alignment_result, filtered_alignment_result, G,
+                      ID=ID, LD=LD, AL=AL, AS=AS)
     tree = Tree()
     tree.load_alignment_result(filtered_alignment_result)  # only for mcl
     logger.info(f'- Recording the paralog node in the distance graph...')
@@ -636,6 +645,8 @@ def merge_tree(input_file, previous_dir, orth_list: list, outdir: str, coverage:
     logger.info(
         f'- Merging new sequences with previous clustering results from {previous_dir}')
 
+    if os.path.realpath(outdir) == os.path.realpath(previous_dir):
+        raise ValueError("Incremental alignment requires a separate output directory")
     # Load previous tree structure from pickle
     import pickle
     from pgap2.lib.pklcheck import PklCheck
@@ -933,60 +944,15 @@ def merge_tree(input_file, previous_dir, orth_list: list, outdir: str, coverage:
         max_targets=max_targets
     )
 
-    # Merge with previous alignment result to get complete alignment data
-    prev_alignment_result = f'{previous_dir}/{aligner}.tsv'
-    merged_alignment_result = f'{outdir}/{aligner}.tsv'
+    _append_previous_alignment(new_alignment_result, previous_dir)
 
-    logger.info(f'- Merging new alignment with previous alignment results...')
-    with open(merged_alignment_result, 'w') as out_fh:
-        # Write new alignment results first
-        with open(new_alignment_result, 'r') as fh:
-            out_fh.write(fh.read())
-
-        # Append previous alignment results if they exist
-        if os.path.exists(prev_alignment_result):
-            with open(prev_alignment_result, 'r') as fh:
-                out_fh.write(fh.read())
-        else:
-            logger.warning(
-                f'Previous alignment result not found: {prev_alignment_result}')
-
-    logger.info(f'- Loading the ortholog node distance graph...')
-    edges = []
+    logger.info('- Loading the ortholog node distance graph...')
     filtered_alignment_result = f'{outdir}/{aligner}.filtered.result'
-
-    with open(merged_alignment_result, 'r') as f:
-        lines = f.readlines()
-
-    # Split the lines into chunks for parallel processing
-    num_threads = threads
-    chunk_size = max(1, len(lines) // num_threads)
-    chunks = [lines[i:i + chunk_size]
-              for i in range(0, len(lines), chunk_size)]
-
-    with ThreadPoolExecutor(max_workers=num_threads) as executor:
-        results = executor.map(
-            partial(process_lines, ID=ID, LD=LD, AL=AL, AS=AS), chunks)
-
-    # Collect all results
-    final_lines = []
-    edges = []
-    for result, edge in results:
-        final_lines.extend(result)
-        edges.extend(edge)
-
-    with open(filtered_alignment_result, 'w') as fh:
-        fh.writelines(final_lines)
-
-    # Load previous distance graph and add new edges
-    G = previous_tree.raw_distance_graph.copy() if hasattr(previous_tree,
-                                                           'raw_distance_graph') and previous_tree.raw_distance_graph else nx.Graph()
-
-    # Add new nodes from mydict
-    G.add_nodes_from(mydict.keys())
-
-    # Add new edges
-    G.add_weighted_edges_from(edges)
+    previous_graph = getattr(previous_tree, 'raw_distance_graph', None)
+    G = previous_graph.copy() if previous_graph else nx.Graph()
+    G.add_nodes_from(mydict)
+    _stream_alignment(new_alignment_result, filtered_alignment_result, G,
+                      ID=ID, LD=LD, AL=AL, AS=AS)
 
     # Create new tree object
     tree = Tree()

@@ -379,9 +379,11 @@ def merge_node(G: nx.Graph, pg, tree: Tree, sources: list, target: str):
 
 
 def shortest_path_length_with_max_length(G, source, target, source_record, depth_limit=20):
-    """Bidirectional shortest path helper with depth limit.
+    """Return visited adjacency sets and a path, limiting each side separately.
 
-    Returns the shortest path and its length within the specified depth limit.
+    Keep the original smaller-frontier tie break and per-side cutoff. The
+    opposite depth map always contained its root at depth zero, so scanning
+    it for a minimum at every vertex did not constrain the combined depth.
     """
     if target == source:
         # Source and target are the same node, return the path with one node
@@ -397,8 +399,7 @@ def shortest_path_length_with_max_length(G, source, target, source_record, depth
     # Initialize fringes
     forward_fringe = [source]
     reverse_fringe = [target]
-    forward_depth = {source: 0}
-    reverse_depth = {target: 0}
+    forward_depth = reverse_depth = 0
 
     while forward_fringe and reverse_fringe:
         # Expand the smaller fringe first
@@ -406,11 +407,11 @@ def shortest_path_length_with_max_length(G, source, target, source_record, depth
             this_level = forward_fringe
             forward_fringe = []
 
-            for v in this_level:
-                # Check the cumulative depth limit (forward + reverse)
-                if forward_depth[v] + min(reverse_depth.values(), default=0) + 1 > depth_limit:
-                    return source_record, []  # Return empty path if cumulative depth limit exceeded
+            forward_depth += 1
+            if forward_depth > depth_limit:
+                return source_record, []
 
+            for v in this_level:
                 # Check if v has already been cached
                 if v in source_record:
                     source_adjs = source_record[v]
@@ -423,7 +424,6 @@ def shortest_path_length_with_max_length(G, source, target, source_record, depth
                     if w not in pred:
                         forward_fringe.append(w)
                         pred[w] = v  # Track the predecessor
-                        forward_depth[w] = forward_depth[v] + 1
 
                     # Check if the forward and reverse fringes meet
                     if w in succ:
@@ -451,11 +451,11 @@ def shortest_path_length_with_max_length(G, source, target, source_record, depth
             this_level = reverse_fringe
             reverse_fringe = []
 
-            for v in this_level:
-                # Check the cumulative depth limit (forward + reverse)
-                if reverse_depth[v] + min(forward_depth.values(), default=0) + 1 > depth_limit:
-                    return source_record, []  # Return empty path if cumulative depth limit exceeded
+            reverse_depth += 1
+            if reverse_depth > depth_limit:
+                return source_record, []
 
+            for v in this_level:
                 # Check if v has already been cached
                 if v in source_record:
                     source_adjs = source_record[v]
@@ -468,7 +468,6 @@ def shortest_path_length_with_max_length(G, source, target, source_record, depth
                     if w not in succ:
                         reverse_fringe.append(w)
                         succ[w] = v  # Track the successor
-                        reverse_depth[w] = reverse_depth[v] + 1
 
                     # Check if the forward and reverse fringes meet
                     if w in pred:
