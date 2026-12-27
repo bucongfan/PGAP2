@@ -25,6 +25,7 @@ Reference:
 import math
 import itertools
 import networkx as nx
+from scipy.special import gammaincc
 
 from tqdm import tqdm
 from loguru import logger
@@ -213,34 +214,7 @@ def _chi2_survival_even_df(x: float, k: int) -> float:
         return 1.0
 
     half_x = x / 2.0
-
-    # When the Poisson mean (half_x) greatly exceeds k, every term
-    # e^{-half_x} · (half_x)^i / i!  is negligible → P ≈ 0.
-    if half_x > k + 700:
-        return 0.0
-
-    # Compute each log-term: log_term_i = i·ln(half_x) − lgamma(i+1)
-    # Then result = exp(−half_x) · Σ exp(log_term_i)
-    #             = exp(−half_x + logsumexp(log_terms))
-    log_hx = math.log(half_x) if half_x > 0 else float('-inf')
-    max_lt = float('-inf')
-    log_terms = []
-    for i in range(k):
-        lt = i * log_hx - _log_gamma(i + 1)
-        log_terms.append(lt)
-        if lt > max_lt:
-            max_lt = lt
-
-    # logsumexp
-    acc = 0.0
-    for lt in log_terms:
-        acc += math.exp(lt - max_lt)
-    log_sum = max_lt + math.log(acc)
-
-    log_result = -half_x + log_sum
-    if log_result < -745:
-        return 0.0
-    return min(math.exp(log_result), 1.0)
+    return float(min(max(gammaincc(k, half_x), 0.0), 1.0))
 
 
 def _fisher_combined_pvalue(pvalues: List[float]) -> float:
@@ -320,11 +294,20 @@ def build_position_index(
         lambda: defaultdict(list)
     )
 
+    contig_order = getattr(tree, 'contig_order', None) or {}
+
     for strain_index, strain in pg.strain_dict.items():
         gene_num = strain.gene_num  # list of gene counts per contig
         for contig_index, gene_count in enumerate(gene_num):
-            for gene_index in range(gene_count):
-                gene_id = f"{strain_index}:{contig_index}:{gene_index}"
+            contig_key = f"{strain_index}:{contig_index}"
+            if contig_key in contig_order:
+                ordered_gids = contig_order[contig_key]
+            else:
+                ordered_gids = [
+                    f"{strain_index}:{contig_index}:{gene_index}"
+                    for gene_index in range(gene_count)
+                ]
+            for pos_idx, gene_id in enumerate(ordered_gids):
                 cluster_id = gene_to_cluster.get(gene_id, None)
                 if cluster_id is None:
                     continue
@@ -334,7 +317,7 @@ def build_position_index(
                     gene_id=gene_id,
                     strain_index=strain_index,
                     contig_index=contig_index,
-                    position_index=gene_index,
+                    position_index=pos_idx,
                     strand=strand,
                     cluster_id=cluster_id
                 )
@@ -494,6 +477,8 @@ def find_syntenic_blocks(
     for group_hits in groups.values():
         if len(group_hits) < min_genes:
             continue
+        if len({h.cluster_id for h in group_hits}) < min_genes:
+            continue
         p_order = _order_pvalue_for_block(group_hits) if use_order else 1.0
         if use_order and p_order > pval_threshold:
             continue
@@ -594,7 +579,7 @@ def aggregate_neighborhoods(
 
     # ---- B: Prune weak edges & build nx.Graph in one pass ---------------
     N = nx.Graph()
-    for (a, b), gs in edge_genomes.items():
+    for (a, b), gs in sorted(edge_genomes.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
         if len(gs) >= min_genomes:
             N.add_edge(a, b, weight=edge_weight[(a, b)])
     del edge_genomes, edge_weight  # free memory
@@ -893,7 +878,7 @@ def discover_neighborhoods(
                       max_gap, min_genes, pval_threshold, use_order),
         ) as pool:
             for pair_blocks in tqdm(
-                pool.imap_unordered(_process_pair, pairs, chunksize=64),
+                pool.imap(_process_pair, pairs, chunksize=64),
                 total=num_pairs,
                 unit=" pair",
                 desc=tqdm_.step(-1),
@@ -957,14 +942,13 @@ def write_neighborhood_tsv(
 
         for neigh in neighborhoods:
             rep = neigh.representative_block
-            if rep is None:
-                continue
+            pval_order_str = f"{rep.pvalue_order:.2e}" if rep is not None else "NA"
 
             fh.write(f"neigh_{neigh.neighborhood_id}\t"
                      f"{neigh.num_clusters}\t"
                      f"{neigh.num_genomes}\t"
                      f"{neigh.pvalue:.2e}\t"
-                     f"{rep.pvalue_order:.2e}\n")
+                     f"{pval_order_str}\n")
 
     logger.info(f"Neighborhood results written to {outfile}")
     return outfile
@@ -983,6 +967,10 @@ def write_neighborhood_detail_tsv(
     Each row represents one genome's instance of a neighborhood, showing
     which clusters are present, the completeness fraction, and gene IDs.
     """
+    node_to_clust = (
+        {node: f"clust_{idx}" for idx, node in enumerate(G.nodes())}
+        if G is not None else {}
+    )
     outfile = f"{outdir}/{prefix}.synteny_detail.tsv"
     with open(outfile, 'w') as fh:
         fh.write("#neighborhood_id\tgenome\tnum_present\tnum_total\t"
@@ -1001,9 +989,12 @@ def write_neighborhood_detail_tsv(
                 gene_ids = ";".join(
                     gp.gene_id for gp in sorted(
                         gp_list, key=lambda g: g.position_index))
+                mapped_clusters = sorted(
+                    present_clusters,
+                    key=lambda c: node_to_clust.get(c, str(c)),
+                )
                 cluster_ids = ",".join(
-                    str(c) for c in sorted(
-                        present_clusters, key=lambda x: str(x)))
+                    node_to_clust.get(c, str(c)) for c in mapped_clusters)
 
                 fh.write(f"neigh_{neigh.neighborhood_id}\t"
                          f"{strain_name}\t"
@@ -1020,7 +1011,8 @@ def write_neighborhood_detail_tsv(
 def write_neighborhood_gml(
     neighborhoods: List[ConservedNeighborhood],
     outdir: str,
-    prefix: str = "pgap2.neighborhood"
+    prefix: str = "pgap2.neighborhood",
+    G: Optional[nx.Graph] = None,
 ):
     """
     Write a gene neighborhood network in GML format.
@@ -1029,11 +1021,17 @@ def write_neighborhood_gml(
     edges = co-occurrence in a neighborhood (weighted by number of genomes).
     """
     H = nx.Graph()
+    node_to_clust = (
+        {node: f"clust_{idx}" for idx, node in enumerate(G.nodes())}
+        if G is not None else {}
+    )
 
     for neigh in neighborhoods:
-        cluster_list = sorted(neigh.cluster_set, key=lambda x: str(x))
-        for cid in cluster_list:
-            nid = str(cid)
+        cluster_list = sorted(
+            (node_to_clust.get(cid, str(cid)) for cid in neigh.cluster_set),
+            key=str,
+        )
+        for nid in cluster_list:
             if not H.has_node(nid):
                 H.add_node(nid, neighborhood=neigh.neighborhood_id)
             else:
@@ -1044,7 +1042,7 @@ def write_neighborhood_gml(
                     if prev != '' else neigh.neighborhood_id)
         for i in range(len(cluster_list)):
             for j in range(i + 1, len(cluster_list)):
-                a, b = str(cluster_list[i]), str(cluster_list[j])
+                a, b = cluster_list[i], cluster_list[j]
                 if H.has_edge(a, b):
                     H[a][b]['weight'] += neigh.num_genomes
                 else:

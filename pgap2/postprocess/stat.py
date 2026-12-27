@@ -277,6 +277,10 @@ def fit_rerefaction(pan_rarefaction, outdir, new_clusters=None):
 
         logger.info("Fitting core gene data.")
         try:
+            if len(core_x_data) < 3:
+                raise ValueError(
+                    f"At least 3 strain points are required to uniquely fit the 3-parameter core curve (got {len(core_x_data)})."
+                )
             popt_core, _ = curve_fit(
                 core_gene_model,
                 core_x_data,
@@ -408,7 +412,7 @@ def get_rarefaction(pav: pd.DataFrame, outdir: str, disable: bool = False, threa
     logger.info(f"{pav.shape[1]} strains were found in file")
     logger.info(f"Loaded {pav.shape[0]} gene clusters")
     strain_num = pangp.strain_num
-    if strain_num <= 2:
+    if strain_num < 2:
         logger.error(
             "The number of strains is less than 2, so rarefaction analysis cannot be performed.")
         raise ValueError(
@@ -496,12 +500,13 @@ def get_pan_group(pav: pd.DataFrame, outdir: str, step=0.05):
                 f'strain_num: {strain_num} total_num: {total_strain_num} row: {row}')
         freq = strain_num/total_strain_num
         ofh.write(f'{index}\t{strain_num}\t{freq}\n')
-        group_freq = round(int(freq/step)*step, 2)
+        group_freq = round(int(round(freq/step, 9))*step, 2)
         assert group_freq in x_index, logger.error(
             f'group_freq: {group_freq} not in x: {x}')
         y[x_index[group_freq]] += 1
         if strain_num == 0:
-            print(f'Warning: strain_num is 0 for index {index}')
+            logger.warning(f'Warning: strain_num is 0 for index {index}, skipping pan-group classification')
+            continue
         pangroup = pan_judger(strain_num, total_strain_num)
         pan_group[pangroup] += 1
 
@@ -525,7 +530,7 @@ def get_pan_group(pav: pd.DataFrame, outdir: str, step=0.05):
                 k = 'Shell'
             elif k == 'Cloud':
                 k = 'Cloud'
-            proportion = round(100*v/total_clusters, 2)
+            proportion = round(100*v/total_clusters, 2) if total_clusters else 0.0
             ofh.write(f'{k}\t{v}\t{proportion}\n')
 
     with open(f'{outdir}/postprocess.para_stat.tsv', mode='w') as ofh:

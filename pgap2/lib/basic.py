@@ -69,13 +69,18 @@ class Basic():
 
     def load_used_clusters(self, clusts, file):
         self.customized_cluster = set()
-        if clusts and os.path.exists(clusts):
+        if clusts:
+            if not os.path.exists(clusts):
+                msg = f"Specified cluster list file does not exist: {clusts}"
+                logger.error(msg)
+                raise FileNotFoundError(msg)
             with open(clusts) as fh:
                 for line in fh:
                     if line.startswith('#'):
                         continue
                     clust_name = line.strip()
-                    self.customized_cluster.add(clust_name)
+                    if clust_name:
+                        self.customized_cluster.add(clust_name)
             logger.info(
                 f'Total {len(self.customized_cluster)} customized clusters were loaded.')
         else:

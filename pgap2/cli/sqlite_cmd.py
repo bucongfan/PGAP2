@@ -26,9 +26,10 @@ def launch(args: argparse.Namespace):
     else:
         output_path = os.path.join(indir, "pgap2.db")
 
-    # Try to derive project name / species from README.md if not provided
+    # Try to derive project name / species / description from README.md if not provided
     project_name = args.name
     species = args.species
+    description = args.description
 
     readme_path = Path(indir) / "README.md"
     if readme_path.exists():
@@ -37,6 +38,8 @@ def launch(args: argparse.Namespace):
             project_name = readme_info.get("project_name", "")
         if not species:
             species = readme_info.get("species", "")
+        if not description:
+            description = readme_info.get("description", "")
 
     if not project_name:
         project_name = Path(indir).name
@@ -48,7 +51,7 @@ def launch(args: argparse.Namespace):
         output_path=output_path,
         project_name=project_name,
         species=species,
-        description=args.description or "",
+        description=description or "",
     )
 
     return 0

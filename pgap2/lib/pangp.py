@@ -28,7 +28,7 @@ output:
 class PanGP():
     def __init__(self, pav: pd.DataFrame, S, R, K, method) -> None:
         self.pav = pav
-        self.coef_k = K
+        self.coef_k = max(1, int(K))
         self.strain_num = pav.shape[1]
         self.sampling_num = S
         self.repeat = R
@@ -37,7 +37,6 @@ class PanGP():
         self.sampling_method = method
         self.infalted_sampling_num = self.sampling_num*self.coef_k
         self.deflated_sampling_num = 0
-        pass
 
     @staticmethod
     def lazy_random_sample(n, k):
@@ -102,8 +101,15 @@ class PanGP():
                 diversity_scores.append((each_combination, dev_gene_cluster))
             sorted_combinations = sorted(
                 diversity_scores, key=lambda x: x[1], reverse=True)
-            selected_combinations = [sorted_combinations[i][0] for i in range(0, len(
-                sorted_combinations), len(sorted_combinations) // self.deflated_sampling_num)]
+            n_total = len(sorted_combinations)
+            n_target = min(self.deflated_sampling_num, n_total)
+            if n_target <= 0:
+                selected_combinations = []
+            elif n_target == n_total:
+                selected_combinations = [c[0] for c in sorted_combinations]
+            else:
+                indices = np.linspace(0, n_total - 1, n_target, dtype=int)
+                selected_combinations = [sorted_combinations[i][0] for i in indices]
         return selected_combinations
 
     def get_diff_clusters(self, strain_i: int, strain_j: int):

@@ -18,7 +18,7 @@ from pgap2.lib.synteny import (
     write_neighborhood_gml,
 )
 
-from pgap2.utils.supply import set_verbosity_level
+from pgap2.utils.supply import set_verbosity_level, tqdm_
 
 
 def main(
@@ -62,7 +62,8 @@ def main(
         pg: Pangenome = prep_check.data_dump('pangenome')
         tree: Tree = prep_check.data_dump('tree')
 
-    # Reload annotation so pg.annot is available
+    # Reload annotation from current indir so moved/copied directories work
+    pg.load_annot_file(annot_file)
     pg.reload_annot_file(retrieve=retrieve)
 
     # ── Discover neighborhoods ──
@@ -83,7 +84,7 @@ def main(
     prefix = "pgap2.neighborhood"
     write_neighborhood_tsv(neighborhoods, pg, G, outdir, prefix)
     write_neighborhood_detail_tsv(neighborhoods, pg, G, outdir, prefix)
-    write_neighborhood_gml(neighborhoods, outdir, prefix)
+    write_neighborhood_gml(neighborhoods, outdir, prefix, G=G)
 
     logger.success(
         f"Conserved gene neighborhood analysis complete. "
@@ -116,6 +117,7 @@ def postprocess_portal(args):
     outdir = args.outdir if args.outdir else args.indir
     set_verbosity_level(outdir, args.verbose,
                         args.debug, 'postprocess_neighborhood')
+    tqdm_.set_total_step(2)
     launch(args)
 
 

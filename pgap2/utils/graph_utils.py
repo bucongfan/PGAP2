@@ -1,4 +1,5 @@
 import edlib
+import shlex
 import argparse
 import itertools
 import networkx as nx
@@ -29,15 +30,27 @@ def check_min_falen(value):
 
 
 def is_numeric_pd(pav: pd.DataFrame):
+    has_value = False
     for value in pav.values.flatten():
         if pd.isna(value):
             continue
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                # Whitespace-only cells represent missing values in user-edited tables
+                continue
+            if '_' in stripped or ';' in stripped:
+                return False
+            value = stripped
         try:
-            pd.to_numeric(value)
-            return True
-        except ValueError as e:
+            num = float(pd.to_numeric(value))
+            if not np.isfinite(num):
+                return False
+            has_value = True
+        except (ValueError, TypeError) as e:
             logger.debug(f"ValueError encountered: {e}")
             return False
+    return has_value
 
 
 def detect_separator(filename):
@@ -81,11 +94,8 @@ def check_gcode(value):
         24: "Rhabdopleuridae Mitochondrial Code",
         25: "Candidate Division SR1 and Gracilibacteria Code",
         26: "Pachysolen tannophilus Nuclear Code",
-        27: "Karyorelict Nuclear Code",
-        28: "Condylostoma Nuclear Code",
         29: "Mesodinium Nuclear Code",
         30: "Peritrich Nuclear Code",
-        31: "Blastocrithidia Nuclear Code",
         32: "Balanophoraceae Plastid Code",
         33: "Cephalodiscidae Mitochondrial UAA-Tyr Code"
     }
@@ -105,25 +115,32 @@ def bbh_check(pg: Pangenome, tree: Tree, para_clust_a, para_clust_b):
     need_merge = False
     clust_a_mem = tree.leaf_member[para_clust_a]
     clust_b_mem = tree.leaf_member[para_clust_b]
-    union_mem = clust_a_mem.union(clust_b_mem)
     clust_a_strains = tree.leaf_member_strains[para_clust_a]
     clust_b_strains = tree.leaf_member_strains[para_clust_b]
     overlap_strains = clust_a_strains.intersection(clust_b_strains)
 
-    overlap_repre_strain_dict = defaultdict(list)
-    for each_gene in union_mem:
+    clust_a_by_strain = defaultdict(list)
+    for each_gene in clust_a_mem:
         if (strain_index := int(each_gene.split(':')[0])) in overlap_strains:
-            overlap_repre_strain_dict[strain_index].append(
-                each_gene)
+            clust_a_by_strain[strain_index].append(each_gene)
+
+    clust_b_by_strain = defaultdict(list)
+    for each_gene in clust_b_mem:
+        if (strain_index := int(each_gene.split(':')[0])) in overlap_strains:
+            clust_b_by_strain[strain_index].append(each_gene)
 
     best_para_id = 0
     best_overlap_pair = []
-    # stop_event = mp.Event()
-    overlap_repre_gen = (pair for value_list in overlap_repre_strain_dict.values(
-    ) for pair in itertools.combinations(value_list, 2))
+    overlap_repre_gen = (
+        (a, b)
+        for strain_index in overlap_strains
+        for a, b in itertools.product(
+            clust_a_by_strain[strain_index], clust_b_by_strain[strain_index])
+        if a != b and a in pg.nucl_fa and b in pg.nucl_fa
+    )
     for a, b in overlap_repre_gen:
         a, b, this_pwid = get_identity_with_name(
-            a, b, pg.nucl_fa[a], pg.nucl_fa[b])
+            a, b, str(pg.nucl_fa[a]), str(pg.nucl_fa[b]))
         if this_pwid >= pg.dup_id:
             need_merge = True
             best_para_id = this_pwid
@@ -138,13 +155,13 @@ def bbh_check(pg: Pangenome, tree: Tree, para_clust_a, para_clust_b):
         if not need_merge:
             bbh_dict = {key: [item for item in (
                 clust_b_mem if key in clust_b_mem
-                else clust_a_mem) if item != key]
+                else clust_a_mem) if item != key and item in pg.nucl_fa]
                 for key in best_overlap_pair}
             bbh_dict_gen = (
                 (key, value) for key, value_list in bbh_dict.items() for value in value_list)
             event_flag = False
             for a, b in bbh_dict_gen:
-                this_pwid = get_identity(pg.nucl_fa[a], pg.nucl_fa[b])
+                this_pwid = get_identity(str(pg.nucl_fa[a]), str(pg.nucl_fa[b]))
                 if this_pwid > best_para_id:
                     event_flag = True
                     break
@@ -173,8 +190,8 @@ def calculate_pwid(sA, sB, nucl=True):
                                  ('S', 'X'), ('R', 'X'), ('T', 'X'), ('W', 'X'),
                                  ('V', 'X'), ('Y', 'X'), ('X', 'X'), ('Z', 'X'),
                                  ('D', 'B'), ('N', 'B'), ('E', 'Z'), ('Q', 'Z')]
-    aln = edlib.align(sA, sB, mode="NW", task='distance', k=0.5 *
-                      len(sA), additionalEqualities=additional_equalities)
+    aln = edlib.align(sA, sB, mode="NW", task='distance', k=int(0.5 *
+                      len(sA)), additionalEqualities=additional_equalities)
     if aln['editDistance'] == -1:
         return 0.0
     return 1.0 - aln['editDistance'] / float(len(sB))
@@ -225,19 +242,19 @@ def run_mmseq2(data, data_type: str, id: float, coverage: float, outdir: str, th
     if data_type == "fasta":
         fa = data
         run_command(
-            f'mmseqs createdb --shuffle 1 {fa} {outdir}/seq.db -v 0')
+            f'mmseqs createdb --shuffle 1 {shlex.quote(fa)} {shlex.quote(f"{outdir}/seq.db")} -v 0')
         data_index = f'{outdir}/seq.db'
     elif data_type == "index":
         data_index = data
     else:
-        raise (f'ERROR. Tell me on github')
+        raise ValueError(f'ERROR: unsupported data_type {data_type}. Tell me on github')
 
     run_command(
-        f'mmseqs linclust {data_index} {outdir}/seq.clst {outdir}/tmp --min-seq-id {id} -c 0 --threads {threads} --kmer-per-seq 20 -v 0')
+        f'mmseqs linclust {shlex.quote(data_index)} {shlex.quote(f"{outdir}/seq.clst")} {shlex.quote(f"{outdir}/tmp")} --min-seq-id {id} -c 0 --threads {threads} --kmer-per-seq 20 -v 0')
     run_command(
-        f'mmseqs createtsv --first-seq-as-repr 1 {data_index} {data_index} {outdir}/seq.clst {outdir}/this_clust.tab')
+        f'mmseqs createtsv --first-seq-as-repr 1 {shlex.quote(data_index)} {shlex.quote(data_index)} {shlex.quote(f"{outdir}/seq.clst")} {shlex.quote(f"{outdir}/this_clust.tab")}')
     run_command(
-        f'mmseqs createsubdb {outdir}/seq.clst {data_index} {outdir}/seq.clst.rep')
+        f'mmseqs createsubdb {shlex.quote(f"{outdir}/seq.clst")} {shlex.quote(data_index)} {shlex.quote(f"{outdir}/seq.clst.rep")}')
 
     mydict = {}
     with open(f'{outdir}/this_clust.tab') as fh:
@@ -305,21 +322,26 @@ def test_expect_identity(tree: Tree, G: nx.Graph, u, v, identity):
         need_merge = True
     elif max_u is None:
         if abs(identity - max_v) <= tree.expect_identity:
-            G.nodes[u]['max_id'] = max(max_v, identity)
+            new_max = max(max_v, identity)
+            G.nodes[u]['max_id'] = new_max
+            G.nodes[v]['max_id'] = new_max
             need_merge = True
         else:
             need_merge = False
     elif max_v is None:
         if abs(identity - max_u) <= tree.expect_identity:
-            G.nodes[v]['max_id'] = max(max_u, identity)
+            new_max = max(max_u, identity)
+            G.nodes[u]['max_id'] = new_max
+            G.nodes[v]['max_id'] = new_max
             need_merge = True
         else:
             need_merge = False
     else:
         max_id = max(max_u, max_v)
         if abs(identity - max_id) <= tree.expect_identity:
-            G.nodes[u]['max_id'] = max_id
-            G.nodes[v]['max_id'] = max_id
+            new_max = max(max_id, identity)
+            G.nodes[u]['max_id'] = new_max
+            G.nodes[v]['max_id'] = new_max
             need_merge = True
         else:
             need_merge = False
@@ -595,40 +617,30 @@ def get_orth_mci(G: nx.Graph, tree: Tree, clust_a, a):
 
 
 def test_paralog_bbh(G: nx.Graph, pg: Pangenome, tree: Tree, clust_a, clust_b, context_sim, flank):
+    if pg.exhaust_orth:
+        return False
 
-    need_merge = False
-    if not pg.exhaust_orth:
-        for a, b in itertools.product(G.nodes[clust_a]['repre_nodes'], G.nodes[clust_b]['repre_nodes']):
-            need_merge = False
-            if tree.leaf_member_strains[a] & tree.leaf_member_strains[b]:
-                para_id = None
-                if tree.distance_graph.has_edge(a, b):
-                    para_id = tree.distance_graph[a][b]['weight']
-                if para_id is None:
-                    continue
-                # if para_id >= pg.dup_id:
-                #     need_merge = True
-                # elif para_id >= get_orth_mci(G, tree, clust_a, a) or para_id >= get_orth_mci(G, tree, clust_b, b):
-                #     need_merge = True
-                clust_a_orth_mci = get_orth_mci(G, tree, clust_a, a)
-                clust_b_orth_mci = get_orth_mci(G, tree, clust_b, b)
-                if para_id >= clust_a_orth_mci or para_id >= clust_b_orth_mci:
-                    need_merge = True
-                if pg.accurate and need_merge:
-                    if (a, b) in tree.pan_judge_dict:
-                        need_merge = tree.pan_judge_dict[(
-                            a, b)]
-                    elif (b, a) in tree.pan_judge_dict:
-                        need_merge = tree.pan_judge_dict[(
-                            b, a)]
-                    else:
-                        need_merge = bbh_check(
-                            pg, tree, a, b)
-                        tree.pan_judge_dict[(
-                            a, b)] = need_merge
-                if not need_merge:
-                    logger.trace(
-                        '[BBH] reject merge {} and {} -> {}/{}/{}'.format(clust_a, clust_b, para_id, clust_a_orth_mci, clust_b_orth_mci))
-                    break
+    checked_overlap = False
+    for a, b in itertools.product(G.nodes[clust_a]['repre_nodes'], G.nodes[clust_b]['repre_nodes']):
+        if tree.leaf_member_strains[a] & tree.leaf_member_strains[b]:
+            if not tree.distance_graph.has_edge(a, b):
+                continue
+            checked_overlap = True
+            para_id = tree.distance_graph[a][b]['weight']
+            clust_a_orth_mci = get_orth_mci(G, tree, clust_a, a)
+            clust_b_orth_mci = get_orth_mci(G, tree, clust_b, b)
+            pair_merge = para_id >= clust_a_orth_mci or para_id >= clust_b_orth_mci
+            if pg.accurate and pair_merge:
+                if (a, b) in tree.pan_judge_dict:
+                    pair_merge = tree.pan_judge_dict[(a, b)]
+                elif (b, a) in tree.pan_judge_dict:
+                    pair_merge = tree.pan_judge_dict[(b, a)]
+                else:
+                    pair_merge = bbh_check(pg, tree, a, b)
+                    tree.pan_judge_dict[(a, b)] = pair_merge
+            if not pair_merge:
+                logger.trace(
+                    '[BBH] reject merge {} and {} -> {}/{}/{}'.format(clust_a, clust_b, para_id, clust_a_orth_mci, clust_b_orth_mci))
+                return False
 
-    return need_merge
+    return checked_overlap

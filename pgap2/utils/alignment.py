@@ -28,8 +28,8 @@ def run_pw(seqA, seqB, dna=False):
              ('S', 'X'), ('R', 'X'), ('T', 'X'), ('W', 'X'),
              ('V', 'X'), ('Y', 'X'), ('X', 'X'), ('Z', 'X'),
              ('D', 'B'), ('N', 'B'), ('E', 'Z'), ('Q', 'Z')]
-        aln = edlib.align(sA, sB, mode="HW", task='distance', k=0.5 *
-                          len(sA), additionalEqualities=additional_equalities)
+        aln = edlib.align(sA, sB, mode="HW", task='distance', k=int(0.5 *
+                          len(sA)), additionalEqualities=additional_equalities)
         if aln['editDistance'] == -1:
             return 0.0
         return 1.0 - aln['editDistance'] / float(len(sA))

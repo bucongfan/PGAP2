@@ -1,6 +1,7 @@
 import os
 import pickle
 import shlex
+import tempfile
 import argparse
 import itertools
 from time import monotonic
@@ -9,7 +10,7 @@ import networkx as nx
 
 from tqdm import tqdm
 from loguru import logger
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components as ccomps
 
@@ -24,7 +25,10 @@ from pgap2.utils.supply import run_command
 from pgap2.utils.generate_tree import generate_tree
 from pgap2.utils.gene_retriever import retrieve_gene
 from pgap2.utils.arrangement_detector import merge_by_synteny
-from pgap2.utils.data_loader import file_parser, get_file_dict
+from pgap2.utils.data_loader import (
+    file_parser, filter_file_dict, fingerprint_file_dict, get_file_dict,
+    normalize_file_dict, project_output_fingerprints, rebind_cached_project,
+)
 from pgap2.utils.graph_utils import merge_node, shortest_path_length_with_max_length, get_similarity, merge_judge, find_final_node
 
 """
@@ -99,9 +103,9 @@ def select_repre_node(G: nx.Graph, tree: Tree, each_gene, para_repre, para_conte
             clust_099_ref = tree.ortho_para[each_repre]
             if clust_099 == clust_099_ref:
                 return each_repre
-        # Choose the largest one
-        repre_with_max_len = max(
-            tmp_len := {k: G.nodes[k]['length'] for k in max_pool}, key=tmp_len.get)
+        # Choose the largest one (deterministic tie-break by node ID)
+        repre_with_max_len = min(
+            max_pool, key=lambda k: (-G.nodes[k]['length'], str(k)))
         logger.trace(
             f'Conflict in {each_gene} with {max_pool}, choose {repre_with_max_len}')
         return repre_with_max_len
@@ -111,7 +115,7 @@ def select_repre_node(G: nx.Graph, tree: Tree, each_gene, para_repre, para_conte
 
 def classify_paralogs(members):
     class_dict = defaultdict(list)
-    for member in members:
+    for member in sorted(members):
         strain_index, _ = member.split(':', 1)
         class_dict[strain_index].append(member)
     para_clusts = []
@@ -126,29 +130,26 @@ def classify_paralogs(members):
 
 def get_paralogs_repre(members):
     # Find a paralogous gene that has the most occurrences in the members
-    most_common_elements = Counter([member.split(':')[0]
-                                    for member in members]).most_common()
-    # Filter out
-    filtered_elements = [
-        element for element in most_common_elements if element[1] >= 2]
+    counts = Counter(member.split(':')[0] for member in members)
+    # Filter out and sort deterministically (break count ties by strain index)
+    filtered_elements = sorted(
+        ((strain_idx, cnt) for strain_idx, cnt in counts.items() if cnt >= 2),
+        key=lambda x: (-x[1], int(x[0]) if x[0].isdigit() else 0, x[0]),
+    )
 
     if not filtered_elements:
         return None
 
-    max_count = filtered_elements[0][1]
-
-    # Find the gene that meets the most occurrences
-    for element in filtered_elements:
-        if element[1] == max_count:
-            paralog_repre = defaultdict(list)
-            this_count = 0
-            for each_gene in members:
-                strain_index, _ = each_gene.split(':', 1)
-                if strain_index == element[0]:
-                    paralog_repre[each_gene] = [each_gene]
-                    this_count += 1
-                if this_count == max_count:
-                    return paralog_repre
+    best_strain, max_count = filtered_elements[0]
+    paralog_repre = defaultdict(list)
+    this_count = 0
+    for each_gene in members:
+        strain_index, _ = each_gene.split(':', 1)
+        if strain_index == best_strain:
+            paralog_repre[each_gene] = [each_gene]
+            this_count += 1
+        if this_count == max_count:
+            return paralog_repre
 
 
 def generate_network(pg: Pangenome, tree: Tree, guide_dict: dict = None, new_strain_indices: set = None):
@@ -179,7 +180,7 @@ def generate_network(pg: Pangenome, tree: Tree, guide_dict: dict = None, new_str
     for node in tqdm(tree.leaf_root.keys(), unit=' node', desc=tqdm_.step(3), disable=pg.disable_tqdm):
         has_para = orth_identity_tree.nodes[node]['has_para']
         if has_para:
-            para_dict[node] = orth_identity_tree.nodes[node]['members']
+            para_dict[node] = sorted(orth_identity_tree.nodes[node]['members'])
             for each_gene in para_dict[node]:
                 falen = pg.falen[each_gene]
                 _strain = int(each_gene.split(':')[0])
@@ -279,8 +280,8 @@ def generate_network(pg: Pangenome, tree: Tree, guide_dict: dict = None, new_str
             f'{len(split_clusts)} paralogs split into {len(para_clusts)} clusters')
         for each_clust in para_clusts:
             if len(each_clust) > 1:
-                target_node = max(each_clust_len := {
-                                  k: G.nodes[k]['length'] for k in each_clust}, key=each_clust_len.get)
+                target_node = min(
+                    each_clust, key=lambda k: (-G.nodes[k]['length'], str(k)))
                 G = merge_node(G, pg, None, sources=each_clust,
                                target=target_node)
             else:
@@ -332,7 +333,7 @@ def get_pan_clust(G: nx.Graph, pg: Pangenome, tree: Tree, clust):
     repre_node = None
     repre_node_len = 0
 
-    for node in clust_nodes['repre_nodes']:
+    for node in sorted(clust_nodes['repre_nodes'], key=str):
         child_node = node.split('_')[1] if '_' in node else node
         members = tree.leaf_member[node]
         nodes[node].update(members)
@@ -346,43 +347,92 @@ def get_pan_clust(G: nx.Graph, pg: Pangenome, tree: Tree, clust):
     # cache the count of each node
     counts = {node: len(members) for node, members in nodes.items()}
 
-    id_list = np.array([weight * counts[u] * counts[v]
-                       for u, v, weight in subgraph.edges(data='weight')])
+    edge_weights = []
+    pair_counts = []
+    for u, v, weight in subgraph.edges(data='weight'):
+        if weight is None:
+            continue
+        edge_weights.append(weight)
+        pair_counts.append(counts[u] * counts[v])
 
-    minimum_id = np.min(id_list, initial=1) if id_list.size > 0 else 1
-    average_id = np.round(np.mean(id_list), 5) if id_list.size > 0 else 1
-    var = np.round(np.var(id_list), 5) if id_list.size > 0 else 0
+    if edge_weights:
+        weights_arr = np.asarray(edge_weights, dtype=float)
+        counts_arr = np.asarray(pair_counts, dtype=float)
+        minimum_id = float(np.min(weights_arr))
+        mean_val = float(np.average(weights_arr, weights=counts_arr))
+        average_id = round(mean_val, 5)
+        var = round(float(np.average((weights_arr - mean_val) ** 2, weights=counts_arr)), 5)
+    else:
+        minimum_id = 1
+        average_id = 1
+        var = 0
 
     node_set = set(nodes)
 
     uni = 0
-    for u, v, weight in subgraph.edges(data='weight'):
-        if (u in node_set and v not in node_set) or (v in node_set and u not in node_set):
-            uni = max(uni, weight)
+    for u, v, weight in tree.raw_distance_graph.edges(node_set, data='weight'):
+        if weight is not None and ((u in node_set) ^ (v in node_set)):
+            if weight > uni:
+                uni = weight
 
     my_pan_clust = Panclust(one_pan=clust_nodes['members'], min=minimum_id, repre_node=repre_node,
                             uni=uni, var=var, mean=average_id)
     return my_pan_clust
 
 
+_MAX_BALL_CACHE_NODES = 2048
+
+
+def _bounded_bfs_ball(G: nx.Graph, source, max_depth: int, max_nodes: int = _MAX_BALL_CACHE_NODES):
+    """Return the set of vertices within ``max_depth`` edges of ``source``.
+
+    Returns ``None`` if the neighborhood exceeds ``max_nodes`` so high-degree
+    hubs cannot inflate ``pre_compute`` memory usage.
+    """
+    adj = G.adj
+    visited = {source}
+    frontier = [source]
+    for _ in range(max_depth):
+        if not frontier:
+            break
+        next_frontier = []
+        for u in frontier:
+            for w in adj[u]:
+                if w not in visited:
+                    visited.add(w)
+                    if len(visited) > max_nodes:
+                        return None
+                    next_frontier.append(w)
+        frontier = next_frontier
+    return visited
+
+
 def similarity_partition(tree: Tree, G: nx.Graph, nodes, search_distance, pre_compute, pre_changed_nodes):
-    nodes = list(nodes)
+    try:
+        nodes = sorted(nodes)
+    except TypeError:
+        nodes = sorted(nodes, key=str)
     node_distances = {}
+    # Invalidate cached d-hop balls touching any node changed in the prior round.
+    # If B_d(u) is disjoint from pre_changed_nodes, B_d(u) is strictly unchanged.
+    if pre_changed_nodes and pre_compute:
+        for v in nodes:
+            cached = pre_compute.get(v)
+            if cached is not None and not cached.isdisjoint(pre_changed_nodes):
+                del pre_compute[v]
     # G is undirected and immutable during this call. For large groups,
     # reuse neighbor sets for one- and two-hop hits, without populating
-    # pre_compute (only failed searches should change that cache).
+    # pre_compute (only failed searches populate per-node d-hop balls).
     neighbors = None
     if len(nodes) >= 32 and search_distance >= 2:
         neighbors = {v: set(G[v]) for v in nodes}
-    # Recheck both endpoints in the original pair order. A failed search
-    # updates the cache for a, which can change the next pair's decision.
+    uncacheable = set()
     for a, b in itertools.combinations(nodes, 2):
-        if pre_changed_nodes:
-            if a in pre_compute and not pre_compute[a].isdisjoint(pre_changed_nodes):
-                del pre_compute[a]
-            if b in pre_compute and not pre_compute[b].isdisjoint(pre_changed_nodes):
-                del pre_compute[b]
-        if a in pre_compute and b in pre_compute:
+        # If both endpoints have cached d-hop balls and they are disjoint,
+        # dist_G(a, b) > 2 * search_distance is guaranteed (O(N) cache total).
+        ball_a = pre_compute.get(a)
+        ball_b = pre_compute.get(b)
+        if ball_a is not None and ball_b is not None and ball_a.isdisjoint(ball_b):
             continue
         if neighbors is not None:
             if b in neighbors[a]:
@@ -394,7 +444,7 @@ def similarity_partition(tree: Tree, G: nx.Graph, nodes, search_distance, pre_co
                 # in this function count vertices, including both endpoints.
                 node_distances[(a, b)] = 3
                 continue
-        a_adj, path = shortest_path_length_with_max_length(
+        _, path = shortest_path_length_with_max_length(
             G, a, b, {}, search_distance)
         if path:
             for each_node in path:
@@ -402,7 +452,18 @@ def similarity_partition(tree: Tree, G: nx.Graph, nodes, search_distance, pre_co
                     node_distances[(a, b)] = len(path)
                     break
         else:
-            pre_compute[a] = set.union(*a_adj.values())
+            if a not in pre_compute and a not in uncacheable:
+                ball = _bounded_bfs_ball(G, a, search_distance)
+                if ball is None:
+                    uncacheable.add(a)
+                else:
+                    pre_compute[a] = ball
+            if b not in pre_compute and b not in uncacheable:
+                ball = _bounded_bfs_ball(G, b, search_distance)
+                if ball is None:
+                    uncacheable.add(b)
+                else:
+                    pre_compute[b] = ball
     del neighbors
     if not node_distances:
         return [], []
@@ -433,13 +494,20 @@ def similarity_partition(tree: Tree, G: nx.Graph, nodes, search_distance, pre_co
                     node_map[each_node] = node
                     this_nodes.add(each_node)
             subgraph = tree.distance_graph.subgraph(this_nodes)
-            for sub_components in nx.connected_components(subgraph):
+            sub_comps = sorted(
+                (sorted(sc, key=str) for sc in nx.connected_components(subgraph)),
+                key=lambda sc: str(sc[0]) if sc else "",
+            )
+            for sub_components in sub_comps:
                 result = set()
                 for component in sub_components:
                     result.add(node_map[component])
                 if len(result) > 1:
-                    need_merge_nodes.append(list(result))
-                    cluster_nodes = list(result)
+                    try:
+                        cluster_nodes = sorted(result)
+                    except TypeError:
+                        cluster_nodes = sorted(result, key=str)
+                    need_merge_nodes.append(cluster_nodes)
                     cluster_attr = {}
 
                     for node1, node2 in itertools.combinations(cluster_nodes, 2):
@@ -448,8 +516,8 @@ def similarity_partition(tree: Tree, G: nx.Graph, nodes, search_distance, pre_co
                         if not dist:
                             continue
 
-                        repre_nodes1 = G.nodes[node1]['repre_nodes']
-                        repre_nodes2 = G.nodes[node2]['repre_nodes']
+                        repre_nodes1 = sorted(G.nodes[node1]['repre_nodes'], key=str)
+                        repre_nodes2 = sorted(G.nodes[node2]['repre_nodes'], key=str)
                         max_similarity = 0
                         # Traverse all edges between node1 and node2's repre_nodes to find the maximum weight
                         for rn1, rn2 in itertools.product(repre_nodes1, repre_nodes2):
@@ -488,14 +556,21 @@ def merge_by_similarity(G: nx.Graph, pg: Pangenome, tree: Tree, fast: bool = Fal
         merge_event = False
         pre_changed_nodes = changed_nodes
         changed_nodes = set()
-        for main_nodes in tqdm(root_leaf.values(), unit=f" Round: {iter_count}", disable=disable, desc=tqdm_.step(step=step)):
+        if pre_changed_nodes and pre_compute:
+            stale_keys = [
+                k for k, ball in pre_compute.items()
+                if not ball.isdisjoint(pre_changed_nodes)
+            ]
+            for k in stale_keys:
+                del pre_compute[k]
+        for root_key in tqdm(sorted(root_leaf.keys()), unit=f" Round: {iter_count}", disable=disable, desc=tqdm_.step(step=step)):
+            main_nodes = root_leaf[root_key]
             if len(main_nodes) == 1:
                 continue
-            exists_nodes = set()
-            for node in main_nodes:
-                if node in removed_nodes:
-                    continue
-                exists_nodes.add(node)
+            exists_nodes = sorted(
+                (node for node in main_nodes if node not in removed_nodes),
+                key=str,
+            )
             if len(exists_nodes) < 2:
                 continue
 
@@ -504,7 +579,7 @@ def merge_by_similarity(G: nx.Graph, pg: Pangenome, tree: Tree, fast: bool = Fal
                 # Group nodes by their guide cluster
                 cluster_groups = defaultdict(list)
                 for n in exists_nodes:
-                    for m in G.nodes[n]['members']:
+                    for m in sorted(G.nodes[n]['members'], key=str):
                         c = guide_dict.get(m)
                         if c is not None:
                             cluster_groups[c].append(n)
@@ -520,7 +595,7 @@ def merge_by_similarity(G: nx.Graph, pg: Pangenome, tree: Tree, fast: bool = Fal
                         n for n in unique_nodes if n not in removed_nodes and G.has_node(n)]
                     if len(alive) < 2:
                         continue
-                    target = max(alive, key=lambda x: G.nodes[x]['length'])
+                    target = min(alive, key=lambda x: (-G.nodes[x]['length'], str(x)))
                     G = merge_node(G, pg, tree, alive, target=target)
                     merge_event = True
                     for v in alive:
@@ -551,8 +626,8 @@ def merge_by_similarity(G: nx.Graph, pg: Pangenome, tree: Tree, fast: bool = Fal
 
             for clusters, cor_attr in zip(need_merge_nodes, merge_node_attr):
                 if fast:
-                    longest_node = max(
-                        clusters, key=lambda x: G.nodes[x]['length'])
+                    longest_node = min(
+                        clusters, key=lambda x: (-G.nodes[x]['length'], str(x)))
                     G = merge_node(G, pg, tree, clusters,
                                    target=longest_node)
                     merge_event = True
@@ -563,7 +638,7 @@ def merge_by_similarity(G: nx.Graph, pg: Pangenome, tree: Tree, fast: bool = Fal
                 else:
                     split_clust_map = {_: _ for _ in clusters}
                     sorted_edges = sorted(
-                        cor_attr.items(), key=lambda x: (-x[1][0], x[1][1]))
+                        cor_attr.items(), key=lambda x: (-x[1][0], x[1][1], str(x[0][0]), str(x[0][1])))
                     logger.trace(
                         f'Process {len(sorted_edges)} nodes itertively')
 
@@ -603,8 +678,11 @@ def merge_by_similarity(G: nx.Graph, pg: Pangenome, tree: Tree, fast: bool = Fal
                             changed_result[(v, u)] = (v_i, u_i, need_merge)
 
                         if need_merge:
-                            u, v = (u, v) if G.nodes[u]['length'] > G.nodes[v]['length'] else (
-                                v, u)
+                            if (G.nodes[u]['length'] > G.nodes[v]['length']
+                                    or (G.nodes[u]['length'] == G.nodes[v]['length'] and str(u) <= str(v))):
+                                u, v = u, v
+                            else:
+                                u, v = v, u
                             G = merge_node(G, pg, tree, [u, v], target=u)
                             removed_nodes.add(v)
                             split_clust_map[v] = u
@@ -618,10 +696,20 @@ def merge_by_similarity(G: nx.Graph, pg: Pangenome, tree: Tree, fast: bool = Fal
 
 def mcl(pg: Pangenome, tree: Tree):
     mcl_result = f'{pg.outdir}/mcl.result'
+    fd, mcl_abc = tempfile.mkstemp(
+        prefix='.pgap2_mcl_', suffix='.abc', dir=pg.outdir)
+    os.close(fd)
     safe_mcl_result = shlex.quote(mcl_result)
+    safe_mcl_abc = shlex.quote(mcl_abc)
     safe_alignment_result = shlex.quote(tree.alignment_result)
-    run_command(
-        f"{sfw.mcxdeblast} -m9 --score r --line-mode=abc {safe_alignment_result} 2> /dev/null | {sfw.mcl} - --abc -I 1.5 -te {pg.threads} -o {safe_mcl_result} &>/dev/null")
+    try:
+        run_command(
+            f"{sfw.mcxdeblast} -m9 --score r --line-mode=abc {safe_alignment_result} > {safe_mcl_abc} 2>/dev/null")
+        run_command(
+            f"{sfw.mcl} {safe_mcl_abc} --abc -I 1.5 -te {pg.threads} -o {safe_mcl_result} >/dev/null 2>&1")
+    finally:
+        if os.path.exists(mcl_abc):
+            os.remove(mcl_abc)
 
     G = nx.Graph()
     G.add_nodes_from(tree.raw_distance_graph.nodes(data=True))
@@ -684,7 +772,8 @@ def main(indir: str, outdir: str, evalue: float, hconf_thre: float, aligner: str
 
     params = locals().copy()
     decode_status = False
-    file_dict = get_file_dict(indir)
+    raw_file_dict = get_file_dict(indir)
+    file_dict = filter_file_dict(raw_file_dict, annot=annot, warn=False)
     if os.path.exists(f'{outdir}/preprocess.pkl'):
         '''
         Found a previous preprocess.pkl file, loading...
@@ -700,7 +789,7 @@ def main(indir: str, outdir: str, evalue: float, hconf_thre: float, aligner: str
             previous: PklCheck = pickle.load(fh)
             logger.info(f'Check the previous file parameters...')
             decode_status = previous.decode(
-                orth_id=orth_id, para_id=para_id, dup_id=dup_id, accurate=accurate, coverage=coverage, id_attr_key=id_attr_key, type_filter=type_filter, LD=LD, AS=AS, AL=AL, evalue=evalue, aligner=aligner, clust_method=clust_method, falen=falen, annot=annot, retrieve=retrieve,)
+                orth_id=orth_id, para_id=para_id, dup_id=dup_id, accurate=accurate, coverage=coverage, id_attr_key=id_attr_key, type_filter=type_filter, LD=LD, AS=AS, AL=AL, evalue=evalue, aligner=aligner, clust_method=clust_method, falen=falen, annot=annot, retrieve=retrieve, gcode=gcode, max_targets=max_targets,)
             if decode_status:
                 # success
                 pg = previous.data_dump('pangenome')
@@ -718,9 +807,9 @@ def main(indir: str, outdir: str, evalue: float, hconf_thre: float, aligner: str
                     raise ValueError(
                         f'Inconsistent preprocess.pkl: strain count mismatch between pangenome ({pg.strain_num}) and file_dict ({len(previous_file_dict)})')
 
-                if previous_file_dict != file_dict:
+                if normalize_file_dict(previous_file_dict) != normalize_file_dict(file_dict):
                     logger.warning(
-                        f'File structure has changed')
+                        f'File structure has changed relative to cached {outdir}/preprocess.pkl')
                     total_name = list(previous_file_dict.keys(
                     )) + [k for k in file_dict.keys() if k not in previous_file_dict]
 
@@ -729,42 +818,33 @@ def main(indir: str, outdir: str, evalue: float, hconf_thre: float, aligner: str
                     logger.warning(
                         f'{"Previous":<{max_width}}\t{"Current":<{max_width}}')
                     logger.warning(f'{"-"*(max_width*2)}')
-                    new_add = 0
-                    loaded_count = 0
                     for strain in total_name:
                         cur_name = strain if strain in file_dict else ''
                         pre_name = strain if strain in previous_file_dict else ''
-                        if cur_name != pre_name:  # empty
+                        if cur_name != pre_name:  # added or removed strain
                             logger.warning(
                                 f'{pre_name:<{max_width}}\t{cur_name:<{max_width}}')
-                        if cur_name and not pre_name:
-                            new_add += 1
-                        else:
-                            loaded_count += 1
                     logger.warning(f'{"-"*(max_width*2)}')
                     len_prev = len(previous_file_dict)
                     len_cur = len(file_dict)
                     logger.warning(
                         f'{len_prev:<{max_width}}\t{len_cur:<{max_width}}')
-
-                    if new_add:
-                        logger.warning(
-                            f'Total {new_add} new strain added. Make sure the preprocess.pkl I loaded is the right one!!!')
-                        logger.warning(
-                            f'I will reload the file structure from the current input: {indir}')
-                        decode_status = False
-                    if loaded_count < 2:
-                        logger.error(
-                            f'Loaded file has less than 2 strains, it is not a valid file that may cause the --exclude_outlier parameter in preprocess step filtered much strains')
-                        logger.error(
-                            'Please check the input file quality and rerun the preprocess step or just begin from the partition step')
-                        raise ValueError('Invalid preprocess.pkl file')
-
-                    if decode_status:
-                        file_dict = previous_file_dict
+                    logger.warning(
+                        f'Cached preprocess.pkl does not match current input {indir}; rebuilding from scratch.')
+                    decode_status = False
                 else:
-                    logger.info(
-                        f'Load previous file structure from {outdir}/pgap2.pkl')
+                    if (previous.main_data.get('input_fingerprints') != fingerprint_file_dict(file_dict)
+                            or previous.main_data.get('output_fingerprints') != project_output_fingerprints(outdir)):
+                        logger.warning(
+                            f'Input file contents or paired summary files changed relative to cached {outdir}/preprocess.pkl; rebuilding from scratch.')
+                        decode_status = False
+                    elif not rebind_cached_project(
+                            pg, tree, outdir=outdir, aligner=aligner, threads=threads,
+                            disable=disable, need_genome_index=retrieve, need_mpi=retrieve):
+                        decode_status = False
+                    else:
+                        logger.info(
+                            f'Load previous file structure from {outdir}/preprocess.pkl')
 
                 if decode_status:
                     total_bad_gene_num = 0
@@ -790,9 +870,17 @@ def main(indir: str, outdir: str, evalue: float, hconf_thre: float, aligner: str
         If the previous preprocess.pkl file is not found or the parameters are not match,
         it will load the strain from the input directory and create a new pangenome object.
         '''
+        stale_pkl = f'{outdir}/preprocess.pkl'
+        if os.path.exists(stale_pkl):
+            os.remove(stale_pkl)
         logger.info(f'Load strain from {indir}')
         pg = file_parser(
             indir=indir, outdir=outdir, annot=annot, threads=threads, disable=disable, retrieve=retrieve, falen=falen, gcode=gcode, id_attr_key=id_attr_key, type_filter=type_filter, prefix='partition')
+        if pg.strain_num == 0:
+            logger.error(
+                f'No valid strain could be loaded from {indir}. Aborting partition to avoid reusing stale files in {outdir}.')
+            raise ValueError(
+                f'No valid strain loaded from {indir}.')
         file_prot = f'{outdir}/total.involved_prot.fa'
         logger.info(f'Total gene invovled in this project in: {file_prot}')
         pg.load_annot_file(f'{outdir}/total.involved_annot.tsv')
@@ -805,13 +893,20 @@ def main(indir: str, outdir: str, evalue: float, hconf_thre: float, aligner: str
 
         logger.info(
             f'To save the complete information of this project for breakpoint resume...')
+        loaded_file_dict = OrderedDict(
+            (s.strain_name, file_dict[s.strain_name])
+            for _, s in sorted(pg.strain_dict.items())
+            if s.strain_name in file_dict
+        )
         pickle_preprocess = PklCheck(outdir=outdir, name='preprocess')
-        pickle_preprocess.load('file_dict', main_data=file_dict)
+        pickle_preprocess.load('file_dict', main_data=loaded_file_dict)
+        pickle_preprocess.load('input_fingerprints', main_data=fingerprint_file_dict(loaded_file_dict))
+        pickle_preprocess.load('output_fingerprints', main_data=project_output_fingerprints(outdir))
         pickle_preprocess.load('pangenome', main_data=pg, parameter={'orth_id': orth_id, 'para_id': para_id, 'dup_id': dup_id, 'accurate': accurate,
                                                                      'id_attr_key': id_attr_key, 'type_filter': type_filter,
                                                                      'coverage': coverage, 'AS': AS, 'AL': AL, 'LD': LD, 'retrieve': retrieve,
                                                                      'evalue': evalue, 'aligner': aligner, 'clust_method': clust_method,
-                                                                     'annot': annot, 'falen': falen})
+                                                                     'annot': annot, 'falen': falen, 'gcode': gcode, 'max_targets': max_targets})
         pickle_preprocess.load('tree', main_data=tree)
         pickle_preprocess.pickle_()
 

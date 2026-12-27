@@ -1,4 +1,6 @@
 import os
+import shlex
+import shutil
 import pickle
 import networkx as nx
 
@@ -12,7 +14,7 @@ from pgap2.lib.strain import Strain
 from pgap2.lib.pklcheck import PklCheck
 from pgap2.lib.pangenome import Pangenome
 
-from pgap2.utils.supply import tqdm_
+from pgap2.utils.supply import sfw, tqdm_, run_command
 from pgap2.utils.generate_tree import generate_tree
 from pgap2.utils.arrangement_detector import merge_by_synteny
 from pgap2.utils.gene_retriever import retrieve_gene
@@ -279,12 +281,16 @@ def main(dir_a: str, dir_b: str, outdir: str, aligner: str, clust_method: str,
          falen: int, threads: int, id_attr_key: str, type_filter: str,
          annot: bool, gcode: int, retrieve: bool, disable: bool):
 
+    if os.path.realpath(outdir) in (os.path.realpath(dir_a), os.path.realpath(dir_b)):
+        raise ValueError(
+            "Output directory (--outdir) must be different from --dir_a and --dir_b to avoid overwriting input files.")
+
     # ── Load parameters from set A ──
     logger.info(f'Loading parameters from {dir_a}/basic.pkl')
     with open(f'{dir_a}/basic.pkl', 'rb') as fh:
         pkl_a: PklCheck = pickle.load(fh)
         basic_a = pkl_a.data_dump('basic')
-        params = basic_a.params
+        params = dict(basic_a.params) if basic_a.params else {}
 
     # Inherit parameters from set A
     evalue = params['evalue']
@@ -327,6 +333,23 @@ def main(dir_a: str, dir_b: str, outdir: str, aligner: str, clust_method: str,
         basic_b = pkl_b.data_dump('basic')
         params_b = basic_b.params
 
+    current_args = {
+        'aligner': aligner, 'clust_method': clust_method, 'falen': falen,
+        'id_attr_key': id_attr_key, 'type_filter': type_filter,
+        'annot': annot, 'gcode': gcode, 'retrieve': retrieve,
+    }
+    check_keys = ['aligner', 'clust_method', 'falen',
+                  'id_attr_key', 'type_filter', 'annot', 'gcode', 'retrieve']
+    for key in check_keys:
+        if key in params and params[key] != current_args[key]:
+            logger.warning(
+                f"Parameter mismatch with set A: {key} "
+                f"(A: {params[key]}, Current: {current_args[key]})")
+        if params_b and key in params_b and params_b[key] != current_args[key]:
+            logger.warning(
+                f"Parameter mismatch with set B: {key} "
+                f"(B: {params_b[key]}, Current: {current_args[key]})")
+
     if params_b:
         critical_keys = ['orth_id', 'para_id',
                          'dup_id', 'evalue', 'LD', 'AS', 'AL']
@@ -349,9 +372,28 @@ def main(dir_a: str, dir_b: str, outdir: str, aligner: str, clust_method: str,
     # ── Check for duplicate strain names ──
     check_duplicate_strains(pg_a, pg_b)
 
+    if retrieve:
+        missing_refs = []
+        for label, src_root, src_pg in (('A', dir_a, pg_a), ('B', dir_b, pg_b)):
+            for idx in sorted(src_pg.strain_dict.keys()):
+                ref_path = os.path.join(
+                    src_root, 'genome_index', str(idx // 1000), str(idx), 'ref.fa')
+                if not os.path.exists(ref_path):
+                    missing_refs.append(
+                        f"set {label} {src_pg.strain_dict[idx].strain_name} ({ref_path})")
+        if missing_refs:
+            msg = (
+                f"Cannot run 'pgap2 merge --retrieve': missing genome_index reference files "
+                f"for {len(missing_refs)} strain(s) (first missing: {missing_refs[0]}). "
+                f"Both input projects must be generated with --retrieve (or prep)."
+            )
+            logger.error(msg)
+            raise FileNotFoundError(msg)
+
     n_a = pg_a.strain_num
     n_b = pg_b.strain_num
-    reindex_offset = n_a
+    reindex_offset = (
+        max(pg_a.strain_dict.keys()) + 1 if pg_a.strain_dict else 0)
     logger.info(f'Set A: {n_a} strains, Set B: {n_b} strains')
     logger.info(f'Reindex offset for set B: {reindex_offset}')
 
@@ -404,38 +446,37 @@ def main(dir_a: str, dir_b: str, outdir: str, aligner: str, clust_method: str,
 
     # ── Copy genome_index directories for retrieve mode ──
     if retrieve:
-        import shutil
         genome_idx_out = f'{outdir}/genome_index'
+        if os.path.exists(genome_idx_out):
+            shutil.rmtree(genome_idx_out)
         os.makedirs(genome_idx_out, exist_ok=True)
-        # Copy A's genome_index
+
+        def _copy_and_ensure_mpi(src_dir_strain: str, dst_dir_strain: str):
+            os.makedirs(os.path.dirname(dst_dir_strain), exist_ok=True)
+            shutil.copytree(src_dir_strain, dst_dir_strain)
+            dst_ref = os.path.join(dst_dir_strain, 'ref.fa')
+            dst_mpi = os.path.join(dst_dir_strain, 'ref.mpi')
+            if (os.path.exists(dst_ref) and os.path.getsize(dst_ref) > 0
+                    and not os.path.exists(dst_mpi)):
+                run_command(
+                    f"{shlex.quote(sfw.miniprot)} -t 1 -d {shlex.quote(dst_mpi)} {shlex.quote(dst_ref)}")
+
+        # Copy A's genome_index per strain
         genome_idx_a = f'{dir_a}/genome_index'
-        if os.path.exists(genome_idx_a):
-            for item in os.listdir(genome_idx_a):
-                src = os.path.join(genome_idx_a, item)
-                dst = os.path.join(genome_idx_out, item)
-                if os.path.isdir(src) and not os.path.exists(dst):
-                    shutil.copytree(src, dst)
-        # Copy B's genome_index (with reindexed directory names)
+        for old_idx in sorted(pg_a.strain_dict.keys()):
+            src = os.path.join(genome_idx_a, str(old_idx // 1000), str(old_idx))
+            dst = os.path.join(genome_idx_out, str(old_idx // 1000), str(old_idx))
+            if os.path.isdir(src):
+                _copy_and_ensure_mpi(src, dst)
+
+        # Copy B's genome_index per strain (with reindexed directory names)
         genome_idx_b = f'{dir_b}/genome_index'
-        if os.path.exists(genome_idx_b):
-            for dir_idx in os.listdir(genome_idx_b):
-                src_dir = os.path.join(genome_idx_b, dir_idx)
-                if not os.path.isdir(src_dir):
-                    continue
-                for strain_idx in os.listdir(src_dir):
-                    try:
-                        old_idx = int(strain_idx)
-                        new_idx = old_idx + reindex_offset
-                        new_dir_idx = new_idx // 1000
-                        dst_parent = os.path.join(
-                            genome_idx_out, str(new_dir_idx))
-                        os.makedirs(dst_parent, exist_ok=True)
-                        src = os.path.join(src_dir, strain_idx)
-                        dst = os.path.join(dst_parent, str(new_idx))
-                        if not os.path.exists(dst):
-                            shutil.copytree(src, dst)
-                    except ValueError:
-                        continue
+        for old_idx in sorted(pg_b.strain_dict.keys()):
+            new_idx = old_idx + reindex_offset
+            src = os.path.join(genome_idx_b, str(old_idx // 1000), str(old_idx))
+            dst = os.path.join(genome_idx_out, str(new_idx // 1000), str(new_idx))
+            if os.path.isdir(src):
+                _copy_and_ensure_mpi(src, dst)
 
     # ── Build merged tree ──
     logger.info('Building merged tree...')
@@ -463,7 +504,7 @@ def main(dir_a: str, dir_b: str, outdir: str, aligner: str, clust_method: str,
         'type_filter': type_filter, 'coverage': coverage,
         'AS': AS, 'AL': AL, 'LD': LD, 'retrieve': retrieve,
         'evalue': evalue, 'aligner': aligner, 'clust_method': clust_method,
-        'annot': annot, 'falen': falen})
+        'annot': annot, 'falen': falen, 'gcode': gcode, 'max_targets': max_targets})
     pickle_preprocess.load('tree', main_data=tree)
     pickle_preprocess.pickle_()
 
@@ -494,7 +535,7 @@ def main(dir_a: str, dir_b: str, outdir: str, aligner: str, clust_method: str,
     # pair involving B genes, letting the standard merge logic handle them.
     # B's internal structure is already well-clustered from its previous run,
     # so the normal judgment overhead for within-B pairs is minimal.
-    new_strain_indices = set(range(reindex_offset, reindex_offset + n_b))
+    new_strain_indices = set(pg_b_reindexed.strain_dict.keys())
     logger.info(
         f'New strain indices (set B): {min(new_strain_indices)}-{max(new_strain_indices)}')
 
@@ -575,7 +616,19 @@ def main(dir_a: str, dir_b: str, outdir: str, aligner: str, clust_method: str,
 
     # ─────────────────────── Organize results ────────────────────────────────
     logger.info('Organize the results')
-    pg.init_pan_temp()
+    surviving_indices = sorted(pg.strain_dict.keys())
+    is_sparse = surviving_indices != list(range(len(surviving_indices)))
+    if is_sparse:
+        n_slots = max(surviving_indices) + 1
+        pg.one_pan = [""] * n_slots
+        pg.one_pan_symbol = [""] * n_slots
+        pg.one_pav = [0] * n_slots
+        pg.pan_array = []
+        pg.pan_array_symbol = []
+        pg.pav_array = []
+        pg.pan_attr = []
+    else:
+        pg.init_pan_temp()
 
     bar = tqdm(range(G.number_of_nodes()), unit=f" Organize",
                disable=disable, desc=tqdm_.step(-1))
@@ -586,7 +639,11 @@ def main(dir_a: str, dir_b: str, outdir: str, aligner: str, clust_method: str,
     bar.close()
 
     logger.info('Dump the gene content matrix')
-    pg.dump_csv(outdir=outdir, prefix='pgap2.partition')
+    if is_sparse:
+        from pgap2.utils.partition_minus import _dump_csv_sparse
+        _dump_csv_sparse(pg, outdir, surviving_indices, prefix='pgap2.partition')
+    else:
+        pg.dump_csv(outdir=outdir, prefix='pgap2.partition')
 
     logger.info('Dump the gene map graph')
     H = nx.Graph()
@@ -598,6 +655,12 @@ def main(dir_a: str, dir_b: str, outdir: str, aligner: str, clust_method: str,
     pickle_G.load('graph', main_data=G)
     pickle_G.pickle_()
 
+    params.update({
+        'outdir': outdir, 'aligner': aligner, 'clust_method': clust_method,
+        'falen': falen, 'threads': threads, 'id_attr_key': id_attr_key,
+        'type_filter': type_filter, 'annot': annot, 'gcode': gcode,
+        'retrieve': retrieve, 'disable': disable,
+    })
     logger.info('Save basic results for downstream analysis...')
     pickle_basic = PklCheck(outdir=outdir, name='basic')
     pickle_basic.load('basic', main_data=Basic(pg=pg, params=params))

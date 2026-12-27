@@ -78,7 +78,7 @@ draw_gene_number <- function(input_prep) {
   p <- ggviolin(input_prep,
     y = "total_gene_num", add = "jitter", xlab = "Genome", ylab = "Number of genes",
     add.params = list(size = 3, color = "black", fill = "#B8DBB3", shape = 21)
-  ) + theme(legend.position = "None") + scale_x_discrete(labels = c(""))
+  ) + theme(legend.position = "none") + scale_x_discrete(labels = c(""))
   return(p)
 }
 

@@ -111,7 +111,7 @@ def set_verbosity_level(outdir, verbose=False, debug=False, tag='main'):
     logger.info("Set the output directory to {}".format(outdir))
     outdir = os.path.abspath(outdir)
     if not os.path.exists(outdir):
-        os.mkdir(outdir)
+        os.makedirs(outdir, exist_ok=True)
     logger.info(f"Set verbosity level: {'DEBUG' if verbose else 'INFO'}")
     if os.path.exists(f"{outdir}/{tag}.log"):
         os.remove(f"{outdir}/{tag}.log")
@@ -136,6 +136,8 @@ def run_command(cmd):
         ...
     else:
         logger.error(f'Error in running command: {cmd}')
+        if output:
+            logger.error(output)
         raise Exception(f'Error in running command: {cmd}')
 
     return output

@@ -1,4 +1,5 @@
 import os
+import shlex
 import shutil
 import networkx as nx
 
@@ -169,7 +170,9 @@ def run_cdhit(input_file: str,
     else:
         word_size = 4
     run_command(
-        '{} -c {} -i {} -o {} -T {} -s {} -M 0 -d 256 -n {} -b {} -g 1 -l {}'.format(sfw.cdhit, id, input_file, output_file, threads, s, word_size, b, l))
+        '{} -c {} -i {} -o {} -T {} -s {} -M 0 -d 256 -n {} -b {} -g 1 -l {}'.format(
+            shlex.quote(sfw.cdhit), id, shlex.quote(input_file), shlex.quote(output_file),
+            threads, s, word_size, b, l))
 
     mydict = load_cdhit_result(output_file_clstr)
     return mydict, output_file
@@ -185,19 +188,19 @@ def run_mmseq2(data, data_type: str, id: float, coverage: float, outdir: str, th
     if data_type == "fasta":
         fa = data
         run_command(
-            f'mmseqs createdb --shuffle 1 {fa} {outdir}/seq.db -v 0')
+            f'{shlex.quote(sfw.mmseqs2)} createdb --shuffle 1 {shlex.quote(fa)} {shlex.quote(f"{outdir}/seq.db")} -v 0')
         data_index = f'{outdir}/seq.db'
     elif data_type == "index":
         data_index = data
     else:
-        raise (f'ERROR. Tell me on github')
+        raise ValueError(f'ERROR: unsupported data_type {data_type}. Tell me on github')
 
     run_command(
-        f'{sfw.mmseqs2} linclust {data_index} {outdir}/seq.clst {outdir}/tmp --min-seq-id {id} -c {coverage}  --threads {threads} -v 0')
+        f'{shlex.quote(sfw.mmseqs2)} linclust {shlex.quote(data_index)} {shlex.quote(f"{outdir}/seq.clst")} {shlex.quote(f"{outdir}/tmp")} --min-seq-id {id} -c {coverage}  --threads {threads} -v 0')
     run_command(
-        f'{sfw.mmseqs2} createtsv --first-seq-as-repr 1 {data_index} {data_index} {outdir}/seq.clst {outdir}/this_clust.tab --threads {threads}')
+        f'{shlex.quote(sfw.mmseqs2)} createtsv --first-seq-as-repr 1 {shlex.quote(data_index)} {shlex.quote(data_index)} {shlex.quote(f"{outdir}/seq.clst")} {shlex.quote(f"{outdir}/this_clust.tab")} --threads {threads}')
     run_command(
-        f'{sfw.mmseqs2} createsubdb {outdir}/seq.clst {data_index} {outdir}/seq.clst.rep')
+        f'{shlex.quote(sfw.mmseqs2)} createsubdb {shlex.quote(f"{outdir}/seq.clst")} {shlex.quote(data_index)} {shlex.quote(f"{outdir}/seq.clst.rep")}')
 
     mydict = {}
     with open(f'{outdir}/this_clust.tab') as fh:
@@ -217,22 +220,22 @@ def run_alignment(input_file: str, outdir: str, threads: int = 1, max_targets: i
         # make diamond database
         diamond_db = os.path.join(outdir, 'diamond_db')
         run_command(
-            f'{sfw.diamond} makedb --in {input_file} -d {diamond_db} -p {threads} --quiet')
+            f'{shlex.quote(sfw.diamond)} makedb --in {shlex.quote(input_file)} -d {shlex.quote(diamond_db)} -p {threads} --quiet')
 
         # run diamond blastp
         diamond_result = os.path.join(outdir, 'diamond.tsv')
-        run_command(f'{sfw.diamond} blastp -q {input_file} -d {diamond_db} -p {threads} -e {evalue} -k {max_targets} -o {diamond_result} --outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen  &>/dev/null')
+        run_command(f'{shlex.quote(sfw.diamond)} blastp -q {shlex.quote(input_file)} -d {shlex.quote(diamond_db)} -p {threads} -e {evalue} -k {max_targets} -o {shlex.quote(diamond_result)} --outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen >/dev/null 2>&1')
         return diamond_result
     elif aligner == 'blastp':
         # make blast database
         blast_db = os.path.join(outdir, 'blast_db')
         run_command(
-            f'{sfw.makeblastdb} -in {input_file} -dbtype prot -out {blast_db} -parse_seqids')
+            f'{shlex.quote(sfw.makeblastdb)} -in {shlex.quote(input_file)} -dbtype prot -out {shlex.quote(blast_db)} -parse_seqids')
 
         # run blastp
         blast_result = os.path.join(outdir, 'blast.tsv')
         run_command(
-            f'{sfw.blastp} -query {input_file} -db {blast_db} -num_threads {threads} -out {blast_result} -evalue {evalue} -max_target_seqs {max_targets} -outfmt "6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen"')
+            f'{shlex.quote(sfw.blastp)} -query {shlex.quote(input_file)} -db {shlex.quote(blast_db)} -num_threads {threads} -out {shlex.quote(blast_result)} -evalue {evalue} -max_target_seqs {max_targets} -outfmt "6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen"')
         return blast_result
 
 
@@ -266,26 +269,26 @@ def run_incremental_alignment(new_file: str, prev_file: str, outdir: str, thread
         logger.debug(f'  Step 1/2: Aligning new sequences against themselves')
         new_db = os.path.join(outdir, 'new_diamond_db')
         run_command(
-            f'{sfw.diamond} makedb --in {new_file} -d {new_db} -p {threads} --quiet')
+            f'{shlex.quote(sfw.diamond)} makedb --in {shlex.quote(new_file)} -d {shlex.quote(new_db)} -p {threads} --quiet')
 
         new_vs_new_result = os.path.join(outdir, 'diamond_new_vs_new.tsv')
         run_command(
-            f'{sfw.diamond} blastp -q {new_file} -d {new_db} -p {threads} -e {evalue} '
-            f'-k {max_targets} -o {new_vs_new_result} '
-            f'--outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen &>/dev/null')
+            f'{shlex.quote(sfw.diamond)} blastp -q {shlex.quote(new_file)} -d {shlex.quote(new_db)} -p {threads} -e {evalue} '
+            f'-k {max_targets} -o {shlex.quote(new_vs_new_result)} '
+            f'--outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen >/dev/null 2>&1')
 
         # Step 2: Align new sequences against previous representatives (new vs prev)
         logger.debug(
             f'  Step 2/2: Aligning new sequences against previous representatives')
         prev_db = os.path.join(outdir, 'prev_diamond_db')
         run_command(
-            f'{sfw.diamond} makedb --in {prev_file} -d {prev_db} -p {threads} --quiet')
+            f'{shlex.quote(sfw.diamond)} makedb --in {shlex.quote(prev_file)} -d {shlex.quote(prev_db)} -p {threads} --quiet')
 
         new_vs_prev_result = os.path.join(outdir, 'diamond_new_vs_prev.tsv')
         run_command(
-            f'{sfw.diamond} blastp -q {new_file} -d {prev_db} -p {threads} -e {evalue} '
-            f'-k {max_targets} -o {new_vs_prev_result} '
-            f'--outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen &>/dev/null')
+            f'{shlex.quote(sfw.diamond)} blastp -q {shlex.quote(new_file)} -d {shlex.quote(prev_db)} -p {threads} -e {evalue} '
+            f'-k {max_targets} -o {shlex.quote(new_vs_prev_result)} '
+            f'--outfmt 6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen >/dev/null 2>&1')
 
         # Merge the two results
         merged_result = os.path.join(outdir, 'diamond.tsv')
@@ -304,12 +307,12 @@ def run_incremental_alignment(new_file: str, prev_file: str, outdir: str, thread
         logger.debug(f'  Step 1/2: Aligning new sequences against themselves')
         new_db = os.path.join(outdir, 'new_blast_db')
         run_command(
-            f'{sfw.makeblastdb} -in {new_file} -dbtype prot -out {new_db} -parse_seqids')
+            f'{shlex.quote(sfw.makeblastdb)} -in {shlex.quote(new_file)} -dbtype prot -out {shlex.quote(new_db)} -parse_seqids')
 
         new_vs_new_result = os.path.join(outdir, 'blast_new_vs_new.tsv')
         run_command(
-            f'{sfw.blastp} -query {new_file} -db {new_db} -num_threads {threads} '
-            f'-out {new_vs_new_result} -evalue {evalue} -max_target_seqs {max_targets} '
+            f'{shlex.quote(sfw.blastp)} -query {shlex.quote(new_file)} -db {shlex.quote(new_db)} -num_threads {threads} '
+            f'-out {shlex.quote(new_vs_new_result)} -evalue {evalue} -max_target_seqs {max_targets} '
             f'-outfmt "6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen"')
 
         # Step 2: Align new sequences against previous representatives (new vs prev)
@@ -317,12 +320,12 @@ def run_incremental_alignment(new_file: str, prev_file: str, outdir: str, thread
             f'  Step 2/2: Aligning new sequences against previous representatives')
         prev_db = os.path.join(outdir, 'prev_blast_db')
         run_command(
-            f'{sfw.makeblastdb} -in {prev_file} -dbtype prot -out {prev_db} -parse_seqids')
+            f'{shlex.quote(sfw.makeblastdb)} -in {shlex.quote(prev_file)} -dbtype prot -out {shlex.quote(prev_db)} -parse_seqids')
 
         new_vs_prev_result = os.path.join(outdir, 'blast_new_vs_prev.tsv')
         run_command(
-            f'{sfw.blastp} -query {new_file} -db {prev_db} -num_threads {threads} '
-            f'-out {new_vs_prev_result} -evalue {evalue} -max_target_seqs {max_targets} '
+            f'{shlex.quote(sfw.blastp)} -query {shlex.quote(new_file)} -db {shlex.quote(prev_db)} -num_threads {threads} '
+            f'-out {shlex.quote(new_vs_prev_result)} -evalue {evalue} -max_target_seqs {max_targets} '
             f'-outfmt "6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen"')
 
         # Merge the two results
@@ -340,6 +343,9 @@ def run_incremental_alignment(new_file: str, prev_file: str, outdir: str, thread
 
 def generate_tree(input_file, orth_list: list, outdir: str, coverage: float, evalue: float, falen: int, disable: bool = False, threads: int = 1, max_targets: int = 2000, ID: int = 0, LD: int = 0.7, AL: float = 0, AS: float = 0, aligner='diamond', clust_method='cdhit') -> Tree:
     falen -= 1  # l is the length of the word, so the actual length of the word is l+1
+    # Deduplicate rounded identity levels while preserving order to prevent
+    # directory collisions (e.g. when dup_id == orth_id).
+    orth_list = list(dict.fromkeys(round(identity, 3) for identity in orth_list))
     orth_tree = nx.DiGraph()
     bar = tqdm(range(len(orth_list)),
                unit=f" clust iteration", disable=disable, desc=tqdm_.step(2))
@@ -349,7 +355,6 @@ def generate_tree(input_file, orth_list: list, outdir: str, coverage: float, eva
     logger.info(f'- Hierarchical clustering...')
     for i, identity in enumerate(orth_list):
         bar.update()
-        identity = round(identity, 3)
         logger.debug(
             f'- Running iterative clust: identity={identity}')
 
@@ -387,6 +392,8 @@ def generate_tree(input_file, orth_list: list, outdir: str, coverage: float, eva
 
                 pse_repre = f'{repre}_{identity}'
                 hier_dict[repre] = pse_repre
+                if len(orth_list) == 1:
+                    need_relabeled[pse_repre] = repre
                 need_added_node.append(
                     (pse_repre, {
                         'mci': identity, 'uni': identity,
@@ -427,7 +434,7 @@ def generate_tree(input_file, orth_list: list, outdir: str, coverage: float, eva
     if clust_method == 'mmseqs2':
         # convert the index to fasta
         run_command(
-            f'{sfw.mmseqs2} convert2fasta {input_file} {input_file}.fasta')
+            f'{shlex.quote(sfw.mmseqs2)} convert2fasta {shlex.quote(input_file)} {shlex.quote(f"{input_file}.fasta")}')
         input_file = f'{input_file}.fasta'
     alignment_result = run_alignment(
         input_file=input_file, outdir=outdir, threads=threads, evalue=evalue, aligner=aligner, max_targets=max_targets)
@@ -480,7 +487,7 @@ def run_cdhit_2d(new_file: str, ref_file: str, outdir: str, id: float, l: int = 
 
     # Run cd-hit-2d to compare new sequences against reference
     run_command(
-        f'{sfw.cdhit_2d} -c {id} -i {ref_file} -i2 {new_file} -o {output_file} -T {threads} -s {s} -M 0 -d 256 -n {word_size} -b {b} -g 1 -l {l}')
+        f'{shlex.quote(sfw.cdhit_2d)} -c {id} -i {shlex.quote(ref_file)} -i2 {shlex.quote(new_file)} -o {shlex.quote(output_file)} -T {threads} -s {s} -M 0 -d 256 -n {word_size} -b {b} -g 1 -l {l}')
 
     mydict = load_cdhit_result(output_file_clstr)
 
@@ -540,7 +547,7 @@ def run_mmseqs2_search(new_data, new_data_type: str, ref_db, outdir: str, id: fl
     if new_data_type == 'fasta':
         new_db = f'{outdir}/new_seq.db'
         run_command(
-            f'{sfw.mmseqs2} createdb --shuffle 1 {new_data} {new_db} -v 0')
+            f'{shlex.quote(sfw.mmseqs2)} createdb --shuffle 1 {shlex.quote(new_data)} {shlex.quote(new_db)} -v 0')
     else:
         new_db = new_data
 
@@ -550,7 +557,7 @@ def run_mmseqs2_search(new_data, new_data_type: str, ref_db, outdir: str, id: fl
     tmp_dir = f'{outdir}/tmp'
 
     run_command(
-        f'{sfw.mmseqs2} search {new_db} {ref_db} {result_db} {tmp_dir} '
+        f'{shlex.quote(sfw.mmseqs2)} search {shlex.quote(new_db)} {shlex.quote(ref_db)} {shlex.quote(result_db)} {shlex.quote(tmp_dir)} '
         f'--min-seq-id {id} -c {coverage} --threads {threads} -v 0 --cov-mode 0')
 
     # Create a clustering result by assigning new sequences to their best hit
@@ -560,7 +567,7 @@ def run_mmseqs2_search(new_data, new_data_type: str, ref_db, outdir: str, id: fl
     # We'll use createtsv to export the results
     result_tsv = f'{outdir}/search_result.tsv'
     run_command(
-        f'{sfw.mmseqs2} convertalis {new_db} {ref_db} {result_db} {result_tsv} '
+        f'{shlex.quote(sfw.mmseqs2)} convertalis {shlex.quote(new_db)} {shlex.quote(ref_db)} {shlex.quote(result_db)} {shlex.quote(result_tsv)} '
         f'--format-output query,target -v 0')
 
     # Parse the results to create mydict
@@ -586,7 +593,7 @@ def run_mmseqs2_search(new_data, new_data_type: str, ref_db, outdir: str, id: fl
         else:
             # convert mmseqs2 db to fasta
             fasta_path = f'{outdir}/new_db.fasta'
-            run_command(f'{sfw.mmseqs2} convert2fasta {new_db} {fasta_path}')
+            run_command(f'{shlex.quote(sfw.mmseqs2)} convert2fasta {shlex.quote(new_db)} {shlex.quote(fasta_path)}')
 
         with open(fasta_path) as fh:
             for line in fh:
@@ -614,7 +621,7 @@ def run_mmseqs2_search(new_data, new_data_type: str, ref_db, outdir: str, id: fl
     # Create subdb with only unassigned sequences from new_db
     if unassigned:
         run_command(
-            f'{sfw.mmseqs2} createsubdb {unassigned_file} {new_db} {new_singletons_db} -v 0')
+            f'{shlex.quote(sfw.mmseqs2)} createsubdb {shlex.quote(unassigned_file)} {shlex.quote(new_db)} {shlex.quote(new_singletons_db)} -v 0')
     else:
         # If no unassigned, create an empty database
         logger.warning(
@@ -623,7 +630,7 @@ def run_mmseqs2_search(new_data, new_data_type: str, ref_db, outdir: str, id: fl
         with open(empty_fasta, 'w') as fh:
             pass  # Empty file
         run_command(
-            f'{sfw.mmseqs2} createdb {empty_fasta} {new_singletons_db} -v 0')
+            f'{shlex.quote(sfw.mmseqs2)} createdb {shlex.quote(empty_fasta)} {shlex.quote(new_singletons_db)} -v 0')
 
     logger.debug(f'mmseqs2 search: {len(assigned)} sequences assigned to existing clusters, '
                  f'{len(unassigned)} new singleton clusters')
@@ -864,6 +871,7 @@ def merge_tree(input_file, previous_dir, orth_list: list, outdir: str, coverage:
 
                     # Create the new parent node
                     need_added_node.append((pse_repre, {
+                        'mci': identity,
                         'members': new_members,
                         'strains': new_strains,
                         'has_para': len(new_members) != len(new_strains),
@@ -919,7 +927,7 @@ def merge_tree(input_file, previous_dir, orth_list: list, outdir: str, coverage:
 
     # Get previous representative file
     # Use the final clustering result from previous run
-    prev_final_identity = orth_list[-1]
+    prev_final_identity = round(orth_list[-1], 3)
     prev_final_outdir = f'{previous_dir}/clust_{prev_final_identity}'
 
     if clust_method == 'cdhit':
@@ -931,18 +939,23 @@ def merge_tree(input_file, previous_dir, orth_list: list, outdir: str, coverage:
         if not os.path.exists(prev_repre_file):
             logger.debug(f'Converting previous mmseqs2 database to fasta...')
             run_command(
-                f'{sfw.mmseqs2} convert2fasta {prev_repre_db} {prev_repre_file}')
+                f'{shlex.quote(sfw.mmseqs2)} convert2fasta {shlex.quote(prev_repre_db)} {shlex.quote(prev_repre_file)}')
 
-    # Run incremental alignment: new singletons vs themselves + new singletons vs previous representatives
-    new_alignment_result = run_incremental_alignment(
-        new_file=new_singletons_fa,
-        prev_file=prev_repre_file,
-        outdir=outdir,
-        threads=threads,
-        evalue=evalue,
-        aligner=aligner,
-        max_targets=max_targets
-    )
+    # Run incremental alignment only if there are new singleton sequences
+    if final_new_singletons:
+        new_alignment_result = run_incremental_alignment(
+            new_file=new_singletons_fa,
+            prev_file=prev_repre_file,
+            outdir=outdir,
+            threads=threads,
+            evalue=evalue,
+            aligner=aligner,
+            max_targets=max_targets
+        )
+    else:
+        alignment_name = 'diamond.tsv' if aligner == 'diamond' else 'blast.tsv'
+        new_alignment_result = os.path.join(outdir, alignment_name)
+        open(new_alignment_result, 'w').close()
 
     _append_previous_alignment(new_alignment_result, previous_dir)
 
@@ -951,6 +964,7 @@ def merge_tree(input_file, previous_dir, orth_list: list, outdir: str, coverage:
     previous_graph = getattr(previous_tree, 'raw_distance_graph', None)
     G = previous_graph.copy() if previous_graph else nx.Graph()
     G.add_nodes_from(mydict)
+    G.add_nodes_from(final_new_singletons)
     _stream_alignment(new_alignment_result, filtered_alignment_result, G,
                       ID=ID, LD=LD, AL=AL, AS=AS)
 

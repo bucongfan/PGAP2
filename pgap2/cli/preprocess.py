@@ -16,13 +16,14 @@ def launch(args: argparse.Namespace):
     indir = os.path.abspath(args.indir)
     outdir = os.path.abspath(args.outdir)
     if not os.path.exists(outdir):
-        os.mkdir(outdir)
+        os.makedirs(outdir, exist_ok=True)
+    aligner = 'blastp' if args.aligner == 'blast' else args.aligner
     main(indir=indir, outdir=outdir,
          orth_id=args.orth_id, para_id=args.para_id, dup_id=args.dup_id, accurate=args.accurate,
          id_attr_key=args.id_attr_key, type_filter=args.type_filter, max_targets=args.max_targets,
          LD=args.LD, AS=args.AS, AL=args.AL,
          evalue=args.evalue,
-         aligner=args.aligner, clust_method=args.clust_method,
+         aligner=aligner, clust_method=args.clust_method,
          coverage=0.98,
          #  coverage=args.coverage,
          nodraw=args.nodraw, single_file=args.single_file,
@@ -45,7 +46,7 @@ def preprocess_portal(args):
 
     if args.aligner == 'diamond':
         sfw.check_dependency("diamond")
-    elif args.aligner == 'blast':
+    elif args.aligner in ('blast', 'blastp'):
         sfw.check_dependency("blastp")
         sfw.check_dependency("makeblastdb")
 
@@ -94,7 +95,7 @@ def preprocess_cmd(subparser: _SubParsersAction):
     subparser_preprocess.add_argument('--evalue', required=False, type=float,
                                       default=1e-5, help='The evalue of aligner.')
     subparser_preprocess.add_argument('--aligner', required=False, type=str,
-                                      default='diamond', choices=('diamond', 'blast'), help='The aligner used to pairwise alignment.')
+                                      default='diamond', choices=('diamond', 'blastp', 'blast'), help='The aligner used to pairwise alignment.')
     subparser_preprocess.add_argument('--clust_method', required=False, type=str,
                                       default='mmseqs2', choices=('cdhit', 'mmseqs2'), help='The method used to cluster the genes.')
     subparser_preprocess.add_argument('--marker', required=False,

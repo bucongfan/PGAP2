@@ -177,7 +177,7 @@ class Pangenome():
                     min, mean, var, uni, involved_strain, para_strain, involved_gene, para_gene_num, ','.join(one_pan_symbol)))
 
             for k, v in statistic_dict.items():
-                freq = round(int(v)*100/int(statistic_dict['Total']), 2)
+                freq = round(int(v)*100/int(statistic_dict['Total']), 2) if statistic_dict['Total'] else 0.0
                 limit = ''
                 if k == 'Strict_core':
                     limit = '(strains = 100%)'
@@ -205,7 +205,19 @@ class Pangenome():
 
     def reload_nucl_file(self, tree):
         self.falen = {}
-        if self.accurate:
+        if self.retrieve:
+            self.nucl_fa = {}
+            with open(self.annot_file) as fh:
+                for line in fh:
+                    if line.startswith('#'):
+                        continue
+                    lines = line.strip().split('\t')
+                    gene_index = lines[0]
+                    falen = int(lines[4])
+                    seq = lines[8]
+                    self.nucl_fa.update({gene_index: seq})
+                    self.falen.update({gene_index: falen})
+        elif self.accurate:
             self.nucl_fa = {}
             para_ready_members = set()
 
@@ -241,18 +253,6 @@ class Pangenome():
                         self.nucl_fa.update({gene_index: seq})
             logger.info(
                 f'Load {len(self.nucl_fa)} nucl sequences for bidirection best check')
-        elif self.retrieve:
-            self.nucl_fa = {}
-            with open(self.annot_file) as fh:
-                for line in fh:
-                    if line.startswith('#'):
-                        continue
-                    lines = line.strip().split('\t')
-                    gene_index = lines[0]
-                    falen = int(lines[4])
-                    seq = lines[8]
-                    self.nucl_fa.update({gene_index: seq})
-                    self.falen.update({gene_index: falen})
         else:
             with open(self.annot_file) as fh:
                 for line in fh:
@@ -268,11 +268,13 @@ class Pangenome():
         self.annot = {}
         self.annot_contig_map = {}
         self.gene_rank = defaultdict(lambda: [[], []])  # contig: [plus, minus]
+        self.gene_rank_entries = defaultdict(lambda: [[], []])  # contig: [[(start, gid)], [(start, gid)]]
+        self.contig_orig_starts = defaultdict(list)  # contig: [(start, gid), ...]
         if os.path.exists(flat_annot_file):
             bar = tqdm(total=self.total_gene_num,
                        unit=' Gene', desc=tqdm_.step(6), disable=self.disable_tqdm)
             loaded_contig_name = set()
-            coord_pat = re.compile(r'\[(\d+):\d+\]\(([+-])\)')
+            coord_part_pat = re.compile(r'\[[<>]?(\d+):[<>]?(\d+)\](?:\(([+-?]?)\))?')
 
             with open(flat_annot_file) as fh:
                 for line in fh:
@@ -291,20 +293,35 @@ class Pangenome():
                     gene_id = lines[5]
                     gene_name = lines[6]
                     gene_product = lines[7]
+                    start = None
                     strand = ''
-                    m = coord_pat.search(lines[3])
-                    if m:
-                        start = int(m.group(1))
-                        strand = m.group(2)        # '+' or '-'
-                    if retrieve:
-                        contig = ":".join(lines[0].split(":")[:2])
-                        if strand == '+':
-                            self.gene_rank[contig][0].append(start)
-                        else:
-                            self.gene_rank[contig][1].append(start)
+                    matches = coord_part_pat.findall(lines[3])
+                    if matches:
+                        # Use minimum start across all parts to match Biopython location.start
+                        # (critical for origin-spanning join{...} and strand-less locations).
+                        start = min(int(m[0]) for m in matches)
+                        strand = next((m[2] for m in matches if m[2] in ('+', '-')), '')
+                    if retrieve and start is not None:
+                        contig = contig_key
+                        strand_bucket = 1 if strand == '-' else 0
+                        self.gene_rank[contig][strand_bucket].append(start)
+                        self.gene_rank_entries[contig][strand_bucket].append((start, gene_index))
+                        self.contig_orig_starts[contig].append((start, gene_index))
                     self.annot.update({gene_index: {'len': gene_len, 'id': gene_id,
                                                     'name': gene_name, 'product': gene_product,
                                                     'strand': strand}})
+            if retrieve:
+                def _entry_key(item):
+                    s, gid = item
+                    suffix = gid.rsplit(':', 1)[-1]
+                    return (s, int(suffix) if suffix.isdigit() else 0, gid)
+
+                for contig, ranks in self.gene_rank.items():
+                    ranks[0].sort()
+                    ranks[1].sort()
+                    self.gene_rank_entries[contig][0].sort(key=_entry_key)
+                    self.gene_rank_entries[contig][1].sort(key=_entry_key)
+                    self.contig_orig_starts[contig].sort(key=_entry_key)
             bar.close()
         else:
             logger.error(f'Cannot find the annot file {flat_annot_file}')
@@ -317,7 +334,7 @@ class Pangenome():
         one_pav = self.one_pav[:]
         one_attr = {}
         gene_featrue_stat = {'name': set(), 'product': set()}
-        for gene in pan_clust.gene_clust_list:
+        for gene in sorted(pan_clust.gene_clust_list, key=str):
             strain_index = int(gene.split(':', maxsplit=1)[0])
             gene_id = self.annot[gene]['id']
             gene_name = self.annot[gene]['name']
@@ -335,8 +352,8 @@ class Pangenome():
                 one_pan_symbol[strain_index] += f';{gene}'
                 one_pav[strain_index] += 1
 
-        gene_name = ';'.join(gene_featrue_stat['name'])
-        gene_product = ';'.join(gene_featrue_stat['product'])
+        gene_name = ';'.join(sorted(gene_featrue_stat['name']))
+        gene_product = ';'.join(sorted(gene_featrue_stat['product']))
 
         one_attr.update({'min': pan_clust.min})
         one_attr.update({'var': pan_clust.var})

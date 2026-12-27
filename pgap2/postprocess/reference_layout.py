@@ -25,6 +25,7 @@ Output
 """
 
 import collections
+import math
 from typing import Dict, List, Set, Tuple
 
 import networkx as nx
@@ -60,14 +61,20 @@ def read_gml(gml_path: str) -> nx.Graph:
 # Reference-gene mapping
 # ===========================================================================
 
-def create_mapping(G: nx.Graph, ref_name: str) -> Dict[int, int]:
-    """Build mapping ``{node_id: gene_order}`` for the reference strain.
+def _build_reference_positions(
+    G: nx.Graph, ref_name: str
+) -> Tuple[Dict[int, int], Dict[int, List[int]], List[Tuple[int, int, int]]]:
+    """Build primary and multi-copy reference gene positions for ``ref_name``.
 
-    ``ref_name`` is the strain name (e.g. ``"EC01"``).
-    ``geneIDs`` / ``genomeIDs`` are parallel semicolon-separated lists;
-    gene indices have format ``strain_idx:contig:gene_order``.
+    Returns
+    -------
+    primary_mapping : dict[int, int]
+        First offset position per node (backward-compatible with ``create_mapping``).
+    multi_positions : dict[int, list[int]]
+        All offset positions per node across all contigs/copies in ``ref_name``.
+    contig_gene_hits : list[tuple[int, int, int]]
+        Sorted ``(contig_idx, gene_order, node_id)`` occurrences.
     """
-    # Build strain_name → strain_idx lookup from genomeIDs/geneIDs
     name_to_idx: Dict[str, Set[str]] = {}
     for n in G.nodes():
         nd = G.nodes[n]
@@ -85,7 +92,9 @@ def create_mapping(G: nx.Graph, ref_name: str) -> Dict[int, int]:
             f"Available: {sorted(name_to_idx.keys())}"
         )
 
-    mapping: Dict[int, int] = {}
+    raw_hits_all: Dict[int, List[Tuple[int, int]]] = {}
+    contig_max_order: Dict[int, int] = collections.defaultdict(int)
+    contig_gene_hits: List[Tuple[int, int, int]] = []
     for n in G.nodes():
         nd = G.nodes[n]
         if ref_name not in nd.get("strain_set", set()):
@@ -93,12 +102,40 @@ def create_mapping(G: nx.Graph, ref_name: str) -> Dict[int, int]:
         gene_ids_str = nd.get("geneIDs", "")
         if not gene_ids_str:
             continue
+        hits_for_node: List[Tuple[int, int]] = []
         for gi in gene_ids_str.split(";"):
             parts = gi.split(":")
             if len(parts) == 3 and parts[0] in ref_strain_idxs:
-                mapping[n] = int(parts[2])
-                break
-    return mapping
+                contig_idx = int(parts[1])
+                gene_order = int(parts[2])
+                hits_for_node.append((contig_idx, gene_order))
+                contig_gene_hits.append((contig_idx, gene_order, n))
+                if gene_order > contig_max_order[contig_idx]:
+                    contig_max_order[contig_idx] = gene_order
+        if hits_for_node:
+            raw_hits_all[n] = hits_for_node
+
+    contig_offsets: Dict[int, int] = {}
+    running_offset = 0
+    for cidx in sorted(contig_max_order.keys()):
+        contig_offsets[cidx] = running_offset
+        running_offset += contig_max_order[cidx] + 1
+
+    multi_positions: Dict[int, List[int]] = {
+        n: [contig_offsets[cidx] + gorder for cidx, gorder in hits]
+        for n, hits in raw_hits_all.items()
+    }
+    primary_mapping: Dict[int, int] = {
+        n: pos_list[0] for n, pos_list in multi_positions.items()
+    }
+    contig_gene_hits.sort()
+    return primary_mapping, multi_positions, contig_gene_hits
+
+
+def create_mapping(G: nx.Graph, ref_name: str) -> Dict[int, int]:
+    """Build mapping ``{node_id: gene_order}`` for the reference strain."""
+    primary_mapping, _, _ = _build_reference_positions(G, ref_name)
+    return primary_mapping
 
 
 # ===========================================================================
@@ -150,13 +187,22 @@ def _get_dist(pos_s: int, pos_t: int, max_dist: int) -> int:
     return min(abs(pos_s - pos_t), abs(abs(pos_s - pos_t) - max_dist))
 
 
+def _min_node_dist(
+    pos_s, pos_t, max_dist: int
+) -> int:
+    """Minimum circular distance across all reference copies of two nodes."""
+    list_s = pos_s if isinstance(pos_s, list) else [pos_s]
+    list_t = pos_t if isinstance(pos_t, list) else [pos_t]
+    return min(_get_dist(ps, pt, max_dist) for ps in list_s for pt in list_t)
+
+
 def _add_to_queue(
     G: nx.Graph,
     source_node: int,
     neighbor_nodes: List[int],
     visited: Set[int],
     sink: Dict,
-    mapping: Dict[int, int],
+    mapping: Dict,
     ref_id: str,
     max_dist: int,
     distance_threshold: int = 100,
@@ -174,7 +220,7 @@ def _add_to_queue(
                 sink["sink"] = i
                 visited.add(i)
                 continue
-            dist = _get_dist(mapping[source_node], mapping[i], max_dist)
+            dist = _min_node_dist(mapping[source_node], mapping[i], max_dist)
             if dist > distance_threshold:
                 sink["sink"] = i
         visited.add(i)
@@ -185,20 +231,57 @@ def _add_to_queue(
 # GML writing helpers
 # ===========================================================================
 
+def _gml_escape_str(val: str) -> str:
+    """Escape a string into valid 7-bit ASCII GML format (HTML/XML entities)."""
+    out = []
+    for ch in val:
+        code = ord(ch)
+        if ch == "&":
+            out.append("&amp;")
+        elif ch == '"':
+            out.append("&quot;")
+        elif ch in ("\r", "\n"):
+            out.append(" ")
+        elif code > 127:
+            out.append(f"&#{code};")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _gml_format_float(val: float) -> str:
+    """Format a float as a valid GML real token accepted by ``nx.read_gml``."""
+    v = float(val)
+    if math.isnan(v):
+        return "NAN"
+    if math.isinf(v):
+        return "+INF" if v > 0 else "-INF"
+    s = repr(v)
+    if "." not in s:
+        if "e" in s:
+            mant, exp = s.split("e", 1)
+            return f"{mant}.0e{exp}"
+        if "E" in s:
+            mant, exp = s.split("E", 1)
+            return f"{mant}.0E{exp}"
+        return f"{s}.0"
+    return s
+
+
 def _gml_attr(fh, key, val, indent="    "):
     """Write one GML key-value pair."""
     if isinstance(val, list):
         for item in val:
             _gml_attr(fh, key, item, indent)
     elif isinstance(val, str):
-        val_esc = val.replace("\\", "\\\\").replace('"', '\\"')
+        val_esc = _gml_escape_str(val)
         fh.write(f'{indent}{key} "{val_esc}"\n')
     elif isinstance(val, bool):
         fh.write(f"{indent}{key} {1 if val else 0}\n")
     elif isinstance(val, int):
         fh.write(f"{indent}{key} {val}\n")
     elif isinstance(val, float):
-        fh.write(f"{indent}{key} {val}\n")
+        fh.write(f"{indent}{key} {_gml_format_float(val)}\n")
 
 
 def _write_gml(fh, graph, extra_edge_fn=None):
@@ -262,8 +345,8 @@ def layout(
     logger.info(
         f"  Nodes: {G.number_of_nodes()}, Edges: {G.number_of_edges()}")
 
-    # Build reference mapping
-    mapping = create_mapping(G, ref_name)
+    # Build reference mapping (preserving all paralogous copies per node)
+    mapping, multi_positions, contig_gene_hits = _build_reference_positions(G, ref_name)
     if not mapping:
         all_strains: Set[str] = set()
         for n in G.nodes():
@@ -274,17 +357,16 @@ def layout(
         )
     logger.info(f"  Reference strain: {ref_name}, nodes: {len(mapping)}")
 
-    gene_orders = list(mapping.values())
-    max_dist = max(gene_orders)
+    max_dist = max(p for plist in multi_positions.values() for p in plist) + 1
     logger.info(f"  Max gene order (genome length): {max_dist}")
 
-    # Optionally add reference edges
+    # Optionally add reference edges (within each contig)
     if add_reference_edges:
-        sorted_ref = sorted(mapping.items(), key=lambda x: x[1])
         added = 0
-        for j in range(1, len(sorted_ref)):
-            n1, n2 = sorted_ref[j - 1][0], sorted_ref[j][0]
-            if not G.has_edge(n1, n2):
+        for j in range(1, len(contig_gene_hits)):
+            c1, _, n1 = contig_gene_hits[j - 1]
+            c2, _, n2 = contig_gene_hits[j]
+            if c1 == c2 and n1 != n2 and not G.has_edge(n1, n2):
                 G.add_edge(n1, n2)
                 added += 1
         logger.info(f"  Added {added} reference edges")
@@ -304,7 +386,7 @@ def layout(
     while i < len(ref_node_list):
         nid = ref_node_list[i]
 
-        if nid not in G or nid not in mapping:
+        if nid not in G or nid not in multi_positions:
             i += 1
             continue
 
@@ -313,7 +395,7 @@ def layout(
 
         queue = _add_to_queue(
             G, nid, list(G.neighbors(nid)), visited, sink,
-            mapping, ref_name, max_dist, distance_threshold,
+            multi_positions, ref_name, max_dist, distance_threshold,
         )
 
         while queue:
@@ -321,25 +403,25 @@ def layout(
             visited.add(target)
             queue += _add_to_queue(
                 G, nid, list(G.neighbors(target)), visited, sink,
-                mapping, ref_name, max_dist, distance_threshold,
+                multi_positions, ref_name, max_dist, distance_threshold,
             )
 
         if sink["sink"] is not None:
             logger.debug(
-                f"  Node {nid} (order={mapping[nid]}): "
+                f"  Node {nid} (order={multi_positions[nid]}): "
                 f"long-range sink {sink['sink']}")
             visited.add(sink["sink"])
 
             s_t_graph = G.subgraph(visited).copy()
 
-            # Remove nearby ref-ref edges (should not be cut)
+            # Remove nearby ref-ref edges (should not be cut), checking closest copy pair
             remove = []
             for e in s_t_graph.edges:
                 n0, n1 = e[0], e[1]
                 if (ref_name in G.nodes[n0]["strain_set"]
                         and ref_name in G.nodes[n1]["strain_set"]):
-                    if n0 in mapping and n1 in mapping:
-                        if abs(mapping[n0] - mapping[n1]) < distance_threshold:
+                    if n0 in multi_positions and n1 in multi_positions:
+                        if _min_node_dist(multi_positions[n0], multi_positions[n1], max_dist) < distance_threshold:
                             remove.append(e)
             s_t_graph.remove_edges_from(remove)
 

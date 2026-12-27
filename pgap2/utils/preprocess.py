@@ -10,7 +10,7 @@ import networkx as nx
 from Bio import SeqIO
 from tqdm import tqdm
 from loguru import logger
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 
 from pgap2.lib.species import Species
 from pgap2.lib.pangenome import Pangenome
@@ -19,7 +19,10 @@ from pgap2.lib.pklcheck import PklCheck
 
 from pgap2.utils.supply import sfw, tqdm_
 from pgap2.utils.generate_tree import generate_tree
-from pgap2.utils.data_loader import file_parser, get_file_dict
+from pgap2.utils.data_loader import (
+    file_parser, filter_file_dict, fingerprint_file_dict, get_file_dict,
+    normalize_file_dict, project_output_fingerprints, rebind_cached_project,
+)
 from pgap2.utils.draw import preprocess_draw, preprocess_draw_vector
 
 """
@@ -52,7 +55,7 @@ output:
 def trim_path(ani_result, prefix, suffix):
     trim_result = {}
     for query in ani_result:
-        trim_query = re.match(f'^{prefix}(.*)\.{suffix}$', query).group(1)
+        trim_query = re.match(rf'^{prefix}(.*)\.{suffix}$', query).group(1)
         trim_query = trim_query.replace('/', '')
         trim_result[trim_query] = {}
         for reference in ani_result[query]:
@@ -204,7 +207,8 @@ def find_outlier_from_cloud(genome_attr):
 
 def main(indir, outdir, orth_id, para_id, dup_id, id_attr_key, type_filter, max_targets, evalue, aligner, clust_method, accurate, coverage, nodraw, single_file, LD, AS, AL, marker_file, ani_thre, annot, threads, disable, retrieve, falen, gcode, exclude_outlier=False):
     logger.debug(f'----------------')
-    file_dict = get_file_dict(indir=indir)
+    raw_file_dict = get_file_dict(indir=indir)
+    file_dict = filter_file_dict(raw_file_dict, annot=annot, warn=False)
     decode_status = False
     if os.path.exists(f'{outdir}/preprocess.pkl'):
         logger.info(f'Found {outdir}/preprocess.pkl')
@@ -213,7 +217,7 @@ def main(indir, outdir, orth_id, para_id, dup_id, id_attr_key, type_filter, max_
             previous: PklCheck = pickle.load(fh)
             logger.info(f'Check the previous file parameters...')
             decode_status = previous.decode(
-                orth_id=orth_id, para_id=para_id, dup_id=dup_id, id_attr_key=id_attr_key, type_filter=type_filter, accurate=accurate, coverage=coverage, falen=falen, annot=annot, retrieve=retrieve, evalue=evalue, aligner=aligner, clust_method=clust_method, LD=LD, AS=AS, AL=AL,)
+                orth_id=orth_id, para_id=para_id, dup_id=dup_id, id_attr_key=id_attr_key, type_filter=type_filter, accurate=accurate, coverage=coverage, falen=falen, annot=annot, retrieve=retrieve, evalue=evalue, aligner=aligner, clust_method=clust_method, LD=LD, AS=AS, AL=AL, gcode=gcode, max_targets=max_targets,)
 
             if decode_status:
                 # success
@@ -229,45 +233,37 @@ def main(indir, outdir, orth_id, para_id, dup_id, id_attr_key, type_filter, max_
                         f'This may be caused by a previous run that filtered strains. Will re-run from the beginning.')
                     decode_status = False
 
-                if decode_status and previous_file_dict != file_dict:
+                if decode_status and normalize_file_dict(previous_file_dict) != normalize_file_dict(file_dict):
                     logger.warning(
-                        f'File structure has changed')
-                    total_name = set(list(file_dict.keys()) +
-                                     list(previous_file_dict.keys()))
+                        f'File structure has changed relative to cached {outdir}/preprocess.pkl')
+                    total_name = list(previous_file_dict.keys()) + [
+                        k for k in file_dict.keys() if k not in previous_file_dict
+                    ]
                     max_width = max(
-                        [len(name) for name in total_name.union(set(['previous', 'current']))])+2
+                        [len(name) for name in total_name + ['previous', 'current']])+2
                     logger.warning(
                         f'{"previous":<{max_width}}\t{"current":<{max_width}}')
-                    new_add = 0
-                    loaded_count = 0
                     for strain in total_name:
                         cur_name = strain if strain in file_dict else ''
                         pre_name = strain if strain in previous_file_dict else ''
-                        if cur_name != pre_name:  # empty
+                        if cur_name != pre_name:  # added or removed strain
                             logger.warning(
                                 f'{pre_name:<{max_width}}\t{cur_name:<{max_width}}')
-                        if cur_name and not pre_name:
-                            new_add += 1
-                        else:
-                            loaded_count += 1
-                    if new_add:
-                        logger.warning(
-                            f'Total {new_add} new strain added. Make sure the preprocess.pkl I loaded is the right one!!!')
-                        logger.warning(
-                            f'I will reload the file structure from the current input: {indir}')
-                        decode_status = False
-                    if loaded_count < 2:
-                        logger.error(
-                            f'Loaded file has less than 2 strains, it is not a valid file that may cause the --exclude_outlier parameter in preprocess step filtered much strains')
-                        logger.error(
-                            'Please check the input file quality and rerun the preprocess step or just begin from the partition step')
-                        raise ValueError('Invalid preprocess.pkl file')
-
-                    if decode_status:
-                        file_dict = previous_file_dict
-                else:
+                    logger.warning(
+                        f'Cached preprocess.pkl does not match current input {indir}; rebuilding from scratch.')
+                    decode_status = False
+                elif (previous.main_data.get('input_fingerprints') != fingerprint_file_dict(file_dict)
+                        or previous.main_data.get('output_fingerprints') != project_output_fingerprints(outdir)):
+                    logger.warning(
+                        f'Input file contents or paired summary files changed relative to cached {outdir}/preprocess.pkl; rebuilding from scratch.')
+                    decode_status = False
+                elif not rebind_cached_project(
+                        pg, tree, outdir=outdir, aligner=aligner, threads=threads,
+                        disable=disable, need_genome_index=True, need_mpi=retrieve):
+                    decode_status = False
+                elif decode_status:
                     logger.info(
-                        f'Load previous file structure from {outdir}/pgap2.pkl')
+                        f'Load previous file structure from {outdir}/preprocess.pkl')
                     total_bad_gene_num = 0
                     for strain in tqdm(pg.strain_dict, unit=' strain', disable=disable, desc=tqdm_.step(1)):
                         bad_num = pg.strain_dict[strain].bad_gene_num
@@ -286,15 +282,23 @@ def main(indir, outdir, orth_id, para_id, dup_id, id_attr_key, type_filter, max_
                     f'Previous file parameters is not match, start partition from the begining')
 
     if decode_status is False:
+        stale_pkl = f'{outdir}/preprocess.pkl'
+        if os.path.exists(stale_pkl):
+            os.remove(stale_pkl)
         logger.info(f'Load strain from {indir}')
         pg = file_parser(
             indir=indir, outdir=outdir, annot=annot, threads=threads, disable=disable, retrieve=retrieve, falen=falen, gcode=gcode, id_attr_key=id_attr_key, type_filter=type_filter, prefix='preprocess')
+        if pg.strain_num == 0:
+            logger.error(
+                f'No valid strain could be loaded from {indir}. Aborting preprocess to avoid reusing stale files in {outdir}.')
+            raise ValueError(
+                f'No valid strain loaded from {indir}.')
         file_prot = f'{outdir}/total.involved_prot.fa'
         file_annot = f'{outdir}/total.involved_annot.tsv'
         pg.load_annot_file(file_annot)
         pg.load_prot_file(file_prot)
         tree = generate_tree(
-            input_file=file_prot, orth_list=[dup_id, orth_id], outdir=pg.outdir, max_targets=max_targets, coverage=coverage, LD=LD, AS=AS, AL=AL, falen=falen, disable=disable, threads=threads, evalue=evalue, aligner=aligner, clust_method=clust_method)
+            input_file=file_prot, orth_list=[dup_id, orth_id], outdir=pg.outdir, max_targets=max_targets, coverage=coverage, ID=para_id, LD=LD, AS=AS, AL=AL, falen=falen, disable=disable, threads=threads, evalue=evalue, aligner=aligner, clust_method=clust_method)
 
     sp = Species(marker_file=marker_file,
                  strain_dict=pg.strain_dict, ani=ani_thre, outdir=outdir)
@@ -340,7 +344,8 @@ def main(indir, outdir, orth_id, para_id, dup_id, id_attr_key, type_filter, max_
             hits = sp.mapper.query_draft(query)
             if hits:
                 if hits[0].identity > this_ani:
-                    this_ani = hits[0].ani_thre
+                    this_ani = hits[0].identity
+                    this_outgroup = each_outgroup
         if this_ani == ani_thre:
             logger.warning(
                 f'Still use default ANI threshold: {ani_thre} because the outgroup strain have no effect on it')
@@ -386,10 +391,15 @@ def main(indir, outdir, orth_id, para_id, dup_id, id_attr_key, type_filter, max_
             # Re-run file_parser to rebuild pg and tree with consistent strain indices
             pg = file_parser(
                 indir=indir, outdir=outdir, annot=annot, threads=threads, disable=disable, retrieve=retrieve, falen=falen, gcode=gcode, id_attr_key=id_attr_key, type_filter=type_filter, prefix='preprocess')
+            if pg.strain_num == 0:
+                logger.error(
+                    f'No valid strain remained after outlier exclusion in {indir}. Aborting preprocess.')
+                raise ValueError(
+                    f'No valid strain remained after outlier exclusion in {indir}.')
             pg.load_annot_file(file_annot)
             pg.load_prot_file(file_prot)
             tree = generate_tree(
-                input_file=file_prot, orth_list=[dup_id, orth_id], outdir=pg.outdir, max_targets=max_targets, coverage=coverage, LD=LD, AS=AS, AL=AL, falen=falen, disable=disable, threads=threads, evalue=evalue, aligner=aligner, clust_method=clust_method)
+                input_file=file_prot, orth_list=[dup_id, orth_id], outdir=pg.outdir, max_targets=max_targets, coverage=coverage, ID=para_id, LD=LD, AS=AS, AL=AL, falen=falen, disable=disable, threads=threads, evalue=evalue, aligner=aligner, clust_method=clust_method)
         else:
             logger.info(
                 f'Outlier strains are flagged but kept in the pangenome data (default behavior).')
@@ -400,13 +410,23 @@ def main(indir, outdir, orth_id, para_id, dup_id, id_attr_key, type_filter, max_
     else:  # If it is same number after preprocess, it will not rerun the file_parser
         file_dict = file_dict
 
+    for _strain_obj in pg.strain_dict.values():
+        _strain_obj.__dict__.pop('genome', None)
+
+    loaded_file_dict = OrderedDict(
+        (s.strain_name, file_dict[s.strain_name])
+        for _, s in sorted(pg.strain_dict.items())
+        if s.strain_name in file_dict
+    )
     pickle_preprocess = PklCheck(outdir=outdir, name='preprocess')
-    pickle_preprocess.load('file_dict', main_data=file_dict)
+    pickle_preprocess.load('file_dict', main_data=loaded_file_dict)
+    pickle_preprocess.load('input_fingerprints', main_data=fingerprint_file_dict(loaded_file_dict))
+    pickle_preprocess.load('output_fingerprints', main_data=project_output_fingerprints(outdir))
     pickle_preprocess.load('pangenome', main_data=pg, parameter={'orth_id': orth_id, 'para_id': para_id, 'dup_id': dup_id, 'accurate': accurate,
                                                                  'id_attr_key': id_attr_key, 'type_filter': type_filter,
                                                                  'coverage': coverage, 'AS': AS, 'AL': AL, 'LD': LD, 'retrieve': retrieve,
                                                                  'evalue': evalue, 'aligner': aligner, 'clust_method': clust_method,
-                                                                 'annot': annot, 'falen': falen})
+                                                                 'annot': annot, 'falen': falen, 'gcode': gcode, 'max_targets': max_targets})
     pickle_preprocess.load('tree', main_data=tree)
     pickle_preprocess.pickle_()
 
@@ -425,15 +445,15 @@ def main(indir, outdir, orth_id, para_id, dup_id, id_attr_key, type_filter, max_
         logger.info(f'Vector report at {outdir}:')
         if single_file:
             logger.info(
-                f'[1/5] postprocess.ANI.pdf')
+                f'[1/5] preprocess.ANI.pdf')
             logger.info(
-                f'[2/5] postprocess.gene_number.pdf')
+                f'[2/5] preprocess.gene_number.pdf')
             logger.info(
-                f'[3/5] postprocess.half_core.pdf')
+                f'[3/5] preprocess.half_core.pdf')
             logger.info(
-                f'[4/5] postprocess.proportion.pdf')
+                f'[4/5] preprocess.proportion.pdf')
             logger.info(
-                f'[5/5] postprocess.gene_code.pdf')
+                f'[5/5] preprocess.gene_code.pdf')
         else:
             logger.info(
                 f'[1/1] pgap2.preprocess.pdf')

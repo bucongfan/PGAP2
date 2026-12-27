@@ -1,4 +1,5 @@
 import os
+import shutil
 import pickle
 import networkx as nx
 
@@ -409,7 +410,7 @@ def _dump_csv_sparse(pg, outdir: str, surviving_indices: list,
                         ','.join(one_sym)))
 
         for k, v in statistic_dict.items():
-            freq = round(int(v) * 100 / int(statistic_dict['Total']), 2)
+            freq = round(int(v) * 100 / int(statistic_dict['Total']), 2) if statistic_dict['Total'] else 0.0
             limit = ''
             if k == 'Strict_core':
                 limit = '(strains = 100%)'
@@ -454,12 +455,16 @@ def build_guide_dict_minus(G: nx.Graph, removed_indices: set) -> dict:
 def main(prev_dir: str, removal_file: str, outdir: str,
          threads: int, disable: bool):
 
+    if os.path.realpath(outdir) == os.path.realpath(prev_dir):
+        raise ValueError(
+            "Output directory (--outdir) must be different from --prev_dir to avoid overwriting input files.")
+
     # ── Load parameters from previous result ──
     logger.info(f'Loading parameters from {prev_dir}/basic.pkl')
     with open(f'{prev_dir}/basic.pkl', 'rb') as fh:
         pkl: PklCheck = pickle.load(fh)
         basic = pkl.data_dump('basic')
-        params = basic.params
+        params = dict(basic.params) if basic.params else {}
 
     # Inherit all parameters
     evalue = params['evalue']
@@ -529,7 +534,19 @@ def main(prev_dir: str, removal_file: str, outdir: str,
 
     # ── Filter alignment file ──
     logger.info('Filtering alignment result...')
-    prev_alignment = tree_prev.alignment_result
+    saved_alignment = getattr(tree_prev, 'alignment_result', None) or ''
+    candidate_alignments = []
+    if saved_alignment:
+        candidate_alignments.append(
+            os.path.join(prev_dir, os.path.basename(saved_alignment)))
+    candidate_alignments.append(
+        os.path.join(prev_dir, f'{aligner}.filtered.result'))
+    if saved_alignment:
+        candidate_alignments.append(saved_alignment)
+    prev_alignment = next(
+        (p for p in candidate_alignments if p and os.path.exists(p)),
+        candidate_alignments[0],
+    )
     new_alignment = f'{outdir}/{aligner}.filtered.result'
     filter_alignment_file(prev_alignment, new_alignment, surviving_roots,
                           relabel_map)
@@ -554,26 +571,19 @@ def main(prev_dir: str, removal_file: str, outdir: str,
 
     # ── Copy genome_index for surviving strains (if retrieve mode) ──
     if retrieve:
-        import shutil
         genome_idx_prev = f'{prev_dir}/genome_index'
         genome_idx_out = f'{outdir}/genome_index'
+        if os.path.exists(genome_idx_out):
+            shutil.rmtree(genome_idx_out)
         if os.path.exists(genome_idx_prev):
             os.makedirs(genome_idx_out, exist_ok=True)
-            for contig_dir in os.listdir(genome_idx_prev):
-                src_dir = os.path.join(genome_idx_prev, contig_dir)
-                if not os.path.isdir(src_dir):
-                    continue
-                for entry in os.listdir(src_dir):
-                    try:
-                        if int(entry) in removed_indices:
-                            continue
-                    except ValueError:
-                        continue
-                    src = os.path.join(src_dir, entry)
-                    dst = os.path.join(genome_idx_out, contig_dir, entry)
-                    if not os.path.exists(dst):
-                        os.makedirs(os.path.dirname(dst), exist_ok=True)
-                        shutil.copytree(src, dst)
+            for idx in sorted(pg.strain_dict.keys()):
+                contig_dir = str(idx // 1000)
+                src = os.path.join(genome_idx_prev, contig_dir, str(idx))
+                dst = os.path.join(genome_idx_out, contig_dir, str(idx))
+                if os.path.isdir(src):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copytree(src, dst)
 
     # ── Build pruned Tree object ──
     logger.info('Building pruned Tree object...')
@@ -596,7 +606,7 @@ def main(prev_dir: str, removal_file: str, outdir: str,
         'type_filter': type_filter, 'coverage': coverage,
         'AS': AS, 'AL': AL, 'LD': LD, 'retrieve': retrieve,
         'evalue': evalue, 'aligner': aligner, 'clust_method': clust_method,
-        'annot': annot, 'falen': falen})
+        'annot': annot, 'falen': falen, 'gcode': gcode, 'max_targets': max_targets})
     pickle_preprocess.load('tree', main_data=tree)
     pickle_preprocess.pickle_()
 
@@ -723,6 +733,7 @@ def main(prev_dir: str, removal_file: str, outdir: str,
     pickle_G.load('graph', main_data=G)
     pickle_G.pickle_()
 
+    params.update({'outdir': outdir, 'threads': threads, 'disable': disable})
     logger.info('Save basic results for downstream analysis...')
     pickle_basic = PklCheck(outdir=outdir, name='basic')
     pickle_basic.load('basic', main_data=Basic(pg=pg, params=params))

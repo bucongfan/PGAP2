@@ -1,5 +1,10 @@
 import os
 import re
+import sys
+import json
+import shlex
+import shutil
+import hashlib
 import subprocess
 
 from ete3 import Tree
@@ -63,42 +68,116 @@ class Phylogeny():
         if not add_paras:
             return
         for this_str in add_paras:
-            step = this_str[0]
-            seprator = this_str[1]
-            paras = this_str[2:]
-            if seprator != ':':
-                logger.error(
-                    f"Seprator should be ':', but got {seprator} in {this_str} when loading additional parameters")
-                raise ValueError(
-                    logger.error(f"Seprator should be ':', but got {seprator} in {this_str} when loading additional parameters"))
+            if ':' not in this_str:
+                msg = f"Seprator should be ':', but got {this_str!r} when loading additional parameters"
+                logger.error(msg)
+                raise ValueError(msg)
+            step_str, paras = this_str.split(':', 1)
             try:
                 # step should be int
-                step = int(step)
+                step = int(step_str)
             except ValueError:
-                logger.error(
-                    f"Step should be int, but got {step} in {this_str} when loading additional parameters")
-                raise ValueError(
-                    logger.error(f"Step should be int, but got {step} in {this_str} when loading additional parameters"))
+                msg = f"Step should be int, but got {step_str!r} in {this_str!r} when loading additional parameters"
+                logger.error(msg)
+                raise ValueError(msg)
 
             if step not in self.add_paras_dict:
-                logger.error(
-                    f"Step should be in [2,4,6,7,8,9,10] because only extra software used in these steps, but got {step} in {this_str} when loading additional parameters")
-                raise ValueError(
-                    logger.error(f"Step should be in [2,4,6,7,8,9,10] because only extra software used in these steps, but got {step} in {this_str} when loading additional parameters"))
+                msg = f"Step should be in [2,4,6,7,8,9,10] because only extra software used in these steps, but got {step} in {this_str!r} when loading additional parameters"
+                logger.error(msg)
+                raise ValueError(msg)
             logger.info(
                 f"Additional parameters loaded for step [{step}]: {paras}")
             self.add_paras_dict[step] = paras
 
-    def check_before_run(self, cmd, outdir):
-        worksh = os.path.join(outdir, 'work.sh')
-        if os.path.exists(worksh):
-            with open(worksh, 'r') as f:
-                if cmd in f.read():
-                    for result in self.results_file:
-                        if not os.path.exists(result) or os.path.getsize(result) == 0:
-                            return False
-                    return True
-        return False
+    @staticmethod
+    def _file_digest(path: str):
+        if not path or not os.path.isfile(path):
+            return None
+        h = hashlib.sha256()
+        size = 0
+        with open(path, 'rb') as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                h.update(chunk)
+        return [size, h.hexdigest()]
+
+    @staticmethod
+    def _clear_fa_dirs(wd: str, subdirs):
+        for sub in subdirs:
+            d = os.path.join(wd, sub)
+            if os.path.isdir(d):
+                for fn in os.listdir(d):
+                    if fn.endswith('.fa') or fn.startswith('.'):
+                        fpath = os.path.join(d, fn)
+                        if os.path.isfile(fpath):
+                            os.remove(fpath)
+
+    def check_before_run(self, cmd, outdir, input_files=()):
+        meta_path = os.path.join(outdir, '.step_cache.json')
+        if not os.path.isfile(meta_path):
+            return False
+        try:
+            with open(meta_path, 'r', encoding='utf-8') as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            return False
+        if meta.get('cmd') != cmd:
+            return False
+        expected_inputs = meta.get('inputs')
+        if not isinstance(expected_inputs, dict):
+            return False
+        cur_inputs = {}
+        for inp in input_files:
+            if not inp:
+                continue
+            dig = self._file_digest(inp)
+            if dig is None:
+                return False
+            cur_inputs[os.path.abspath(inp)] = dig
+        if cur_inputs != expected_inputs:
+            return False
+        expected_outputs = meta.get('outputs')
+        if not isinstance(expected_outputs, dict):
+            return False
+        for result in self.results_file:
+            if not os.path.exists(result) or os.path.getsize(result) == 0:
+                return False
+            if os.path.isfile(result):
+                if self._file_digest(result) != expected_outputs.get(os.path.abspath(result)):
+                    return False
+        return True
+
+    def _record_step_done(self, cmd, outdir, input_files=()):
+        inputs_map = {}
+        for inp in input_files:
+            if inp:
+                dig = self._file_digest(inp)
+                if dig is not None:
+                    inputs_map[os.path.abspath(inp)] = dig
+        outputs_map = {}
+        for result in self.results_file:
+            if os.path.isfile(result):
+                dig = self._file_digest(result)
+                if dig is not None:
+                    outputs_map[os.path.abspath(result)] = dig
+        meta_path = os.path.join(outdir, '.step_cache.json')
+        with open(meta_path, 'w', encoding='utf-8') as fh:
+            json.dump({'cmd': cmd, 'inputs': inputs_map, 'outputs': outputs_map}, fh)
+
+    @staticmethod
+    def _translate_cds_record(seq: SeqRecord, gcode: int) -> SeqRecord:
+        try:
+            protein_seq = seq.translate(table=gcode, to_stop=True)
+            prot_str = str(protein_seq.seq)
+        except ValueError:
+            # Dual-meaning stop/sense tables (e.g. 27, 28, 31) forbid to_stop=True in Biopython
+            complete_len = len(seq.seq) - (len(seq.seq) % 3)
+            raw_prot = str(seq.seq[:complete_len].translate(table=gcode))
+            prot_str = raw_prot[:-1] if raw_prot.endswith('*') else raw_prot
+        return SeqRecord(Seq(prot_str), id=seq.id, description=seq.description)
 
     def dump_sequences(self, wd):
         self.results_file = []
@@ -106,28 +185,64 @@ class Phylogeny():
         os.makedirs(outdir_cds, exist_ok=True)
         outdir_prot = os.path.join(wd, '01.gene_prot')
         os.makedirs(outdir_prot, exist_ok=True)
-        if os.path.exists(f'{outdir_cds}_DONE') and os.path.exists(f'{outdir_prot}_DONE'):
+        gcode_marker = os.path.join(outdir_prot, '.gcode')
+        has_existing_files = (
+            any(fn.endswith('.fa') for fn in os.listdir(outdir_prot))
+            or any(fn.endswith('.fa') for fn in os.listdir(outdir_cds))
+        )
+        prev_gcode = None
+        if os.path.exists(gcode_marker):
+            try:
+                with open(gcode_marker, 'r') as fh:
+                    prev_gcode = fh.read().strip()
+            except OSError:
+                prev_gcode = None
+        gcode_changed = (
+            (prev_gcode is not None and prev_gcode != str(self.basic.gcode))
+            or (prev_gcode is None and has_existing_files)
+        )
+        if gcode_changed:
             logger.warning(
-                f"Step 1 already finished. Skip.")
-        else:
-            for cluster, seqs in tqdm(self.basic.used_cluster.items(), desc=tqdm_.step(1)):
-                path_cds = os.path.join(outdir_cds, f'{cluster}.fa')
-                path_prot = os.path.join(outdir_prot, f'{cluster}.fa')
-                if os.path.exists(path_cds) and os.path.exists(path_prot) and os.path.getsize(path_cds) > 0 and os.path.getsize(path_prot) > 0:
-                    logger.debug(
-                        f"File already exists {path_cds} and {path_prot}. Skip.")
-                else:
-                    with open(path_cds, 'w') as fh_cds, open(path_prot, 'w') as fh_prot:
-                        for seq in seqs:
-                            SeqIO.write(seq, fh_cds, 'fasta')
-                            protein_seq = seq.translate(to_stop=True)
-                            protein_record = SeqRecord(
-                                protein_seq.seq, id=seq.id, description=seq.description)
-                            SeqIO.write(protein_record, fh_prot, 'fasta')
-            with open(f'{outdir_cds}_DONE', 'w') as fh:
-                fh.write('DONE\n')
-            with open(f'{outdir_prot}_DONE', 'w') as fh:
-                fh.write('DONE\n')
+                f"Genetic code marker missing or changed ({prev_gcode} -> {self.basic.gcode}); regenerating FASTAs and clearing downstream alignments.")
+            self._clear_fa_dirs(
+                wd, ('01.gene_cds', '01.gene_prot', '02.msa_prot', '03.codon_alignment', '04.trim_alignment'))
+
+        dumped_any = False
+        for cluster, seqs in tqdm(self.basic.used_cluster.items(), desc=tqdm_.step(1)):
+            path_cds = os.path.join(outdir_cds, f'{cluster}.fa')
+            path_prot = os.path.join(outdir_prot, f'{cluster}.fa')
+            expected_cds = "".join(f">{s.description or s.id}\n{s.seq}\n" for s in seqs)
+            cds_sig_file = os.path.join(outdir_cds, f'.{cluster}.sha256')
+            cur_cds_sha = hashlib.sha256(expected_cds.encode('utf-8')).hexdigest()
+            prev_cds_sha = None
+            if os.path.isfile(cds_sig_file):
+                try:
+                    prev_cds_sha = open(cds_sig_file, 'r').read().strip()
+                except OSError:
+                    prev_cds_sha = None
+            if (not gcode_changed
+                    and prev_cds_sha == cur_cds_sha
+                    and os.path.exists(path_cds) and os.path.exists(path_prot)
+                    and os.path.getsize(path_cds) > 0 and os.path.getsize(path_prot) > 0):
+                logger.debug(
+                    f"File already exists {path_cds} and {path_prot}. Skip.")
+            else:
+                dumped_any = True
+                with open(path_cds, 'w') as fh_cds, open(path_prot, 'w') as fh_prot:
+                    for seq in seqs:
+                        SeqIO.write(seq, fh_cds, 'fasta')
+                        protein_record = self._translate_cds_record(seq, self.basic.gcode)
+                        SeqIO.write(protein_record, fh_prot, 'fasta')
+                with open(cds_sig_file, 'w') as sig_fh:
+                    sig_fh.write(cur_cds_sha + '\n')
+        if not dumped_any:
+            logger.warning("Step 1 already finished for all requested clusters. Skip.")
+        with open(gcode_marker, 'w') as fh:
+            fh.write(f'{self.basic.gcode}\n')
+        with open(f'{outdir_cds}_DONE', 'w') as fh:
+            fh.write('DONE\n')
+        with open(f'{outdir_prot}_DONE', 'w') as fh:
+            fh.write('DONE\n')
         self.sequence_cds_path = outdir_cds
         self.sequence_prot_path = outdir_prot
         self.results_file.append(outdir_cds)
@@ -137,8 +252,17 @@ class Phylogeny():
 
     @staticmethod
     def _msa(params):
-        msa_method, cluster, output, cmd = params
-        if os.path.exists(output):
+        if len(params) == 5:
+            msa_method, cluster, output, cmd, input_prot = params
+        else:
+            msa_method, cluster, output, cmd = params
+            input_prot = None
+        up_to_date = (
+            os.path.exists(output) and os.path.getsize(output) > 0
+            and (not input_prot or not os.path.exists(input_prot)
+                 or os.path.getmtime_ns(output) >= os.path.getmtime_ns(input_prot))
+        )
+        if up_to_date:
             logger.debug(f"File already exists {output}. Skip.")
         else:
             process = subprocess.run(
@@ -153,49 +277,85 @@ class Phylogeny():
                     handle.write(process.stdout)
         return ((cluster, output))
 
+    @staticmethod
+    def _is_muscle_v5(muscle_bin: str) -> bool:
+        for flag in ('-version', '--version'):
+            try:
+                proc = subprocess.run(
+                    [muscle_bin, flag], capture_output=True, text=True, timeout=5)
+                out = f"{proc.stdout}\n{proc.stderr}".lower()
+                if 'muscle 5' in out or 'muscle v5' in out:
+                    return True
+                if 'muscle v3' in out or 'muscle 3' in out:
+                    return False
+            except Exception:
+                continue
+        return False
+
     def _generate_msa_commands(self, prot_align_outdir):
         add_paras = self.add_paras_dict[2]
         commands = []
+        muscle_v5 = self._is_muscle_v5(sfw.muscle) if self.msa_method == 'muscle' else False
         with open(f'{prot_align_outdir}.work.sh', 'w') as fh:
             for cluster in self.basic.used_cluster:
                 expected_output = os.path.join(
                     prot_align_outdir, cluster + '.aln.fa')
                 input_prot = os.path.join(
                     self.sequence_prot_path, cluster + '.fa')
+                q_in = shlex.quote(input_prot)
+                q_out = shlex.quote(expected_output)
                 if self.msa_method == 'mafft':
-                    # cline = MafftCommandline(
-                    #     input=input_prot, auto=True, thread=1, quiet=True)
-                    cline = f'{sfw.mafft} --auto --thread 1 {input_prot} {add_paras}'
+                    cline = f'{shlex.quote(sfw.mafft)} --auto --thread 1 {add_paras} {q_in}'.strip()
                 elif self.msa_method == 'muscle':
-                    # cline = MuscleCommandline(
-                    #     input=input_prot, out=expected_output, quiet=True)
-                    cline = f'{sfw.muscle} -in {input_prot} -out {expected_output} -quiet {add_paras}'
+                    if muscle_v5:
+                        cline = f'{shlex.quote(sfw.muscle)} -align {q_in} -output {q_out} {add_paras}'.strip()
+                    else:
+                        cline = f'{shlex.quote(sfw.muscle)} -in {q_in} -out {q_out} -quiet {add_paras}'.strip()
                 elif self.msa_method == 'tcoffee':
-                    # cline = TCoffeeCommandline(
-                    #     infile=input_prot, output='fasta', outfile=expected_output, quiet=True)
-                    # print(str(cline))
-                    cline = f'{sfw.tcoffee} {input_prot} -output fasta -outfile {expected_output} -quiet {add_paras}'
+                    cline = f'{shlex.quote(sfw.tcoffee)} {q_in} -output fasta -outfile {q_out} -quiet {add_paras}'.strip()
                 commands.append((self.msa_method, cluster,
-                                expected_output, str(cline)))
+                                expected_output, str(cline), input_prot))
                 fh.write(f'{str(cline)}\n')
         return commands
 
     def msa(self, wd):
         prot_align_outdir = os.path.join(wd, '02.msa_prot')
         os.makedirs(prot_align_outdir, exist_ok=True)
+        meta_file = os.path.join(prot_align_outdir, '.msa_meta')
+        cur_meta = f"{self.msa_method}\t{self.add_paras_dict[2]}\t{self.basic.gcode}"
+        has_existing = any(fn.endswith('.fa') for fn in os.listdir(prot_align_outdir))
+        prev_meta = None
+        if os.path.exists(meta_file):
+            try:
+                prev_meta = open(meta_file, 'r').read().strip()
+            except OSError:
+                prev_meta = None
+        if (prev_meta is None and has_existing) or (prev_meta is not None and prev_meta != cur_meta):
+            logger.warning(
+                f"MSA settings marker missing or changed ({prev_meta!r} -> {cur_meta!r}); clearing cached alignments.")
+            self._clear_fa_dirs(wd, ('02.msa_prot', '03.codon_alignment', '04.trim_alignment'))
         commands = self._generate_msa_commands(prot_align_outdir)
         results = {}
         self.results_file = []
         with get_context('fork').Pool(self.threads, initializer=set_golbal, initargs=(logger,)) as p:
             for cluster, output in p.imap_unordered(self._msa, tqdm(commands, desc=tqdm_.step(2))):
                 results[cluster] = output
+        with open(meta_file, 'w') as fh:
+            fh.write(cur_meta + '\n')
         self.results_file.append(prot_align_outdir)
         return results
 
     @staticmethod
     def _codon_alignment(params):
         cluster, protein_alignment_file, original_dna_file, expected_output = params
-        if os.path.exists(expected_output) and os.path.getsize(expected_output) > 0:
+        up_to_date = (
+            os.path.exists(expected_output) and os.path.getsize(expected_output) > 0
+            and os.path.getmtime_ns(expected_output) >= max(
+                os.path.getmtime_ns(protein_alignment_file) if os.path.exists(protein_alignment_file) else 0,
+                os.path.getmtime_ns(original_dna_file) if os.path.exists(original_dna_file) else 0,
+            )
+        )
+        if up_to_date:
             logger.debug(f"File already exists {expected_output}. Skip.")
         else:
             original_dna = list(SeqIO.parse(original_dna_file, "fasta"))
@@ -253,13 +413,16 @@ class Phylogeny():
         cluster, codon_aln, trim_align_outdir, trimmer, add_paras = params
         output = os.path.join(
             trim_align_outdir, cluster + '.aln.codon.trimmed.fa')
-        if os.path.exists(output) and os.path.getsize(output) > 0:
+        up_to_date = (
+            os.path.exists(output) and os.path.getsize(output) > 0
+            and (not os.path.exists(codon_aln)
+                 or os.path.getmtime_ns(output) >= os.path.getmtime_ns(codon_aln))
+        )
+        if up_to_date:
             logger.debug(f"File already exists {output}. Skip.")
         else:
-            # cline = '{} {} --output {} --codon --quiet {}'.format(
-            #         trimmer, codon_aln, output, add_paras)
-            cline = '{} {} --output {} --co {}'.format(
-                    trimmer, codon_aln, output, add_paras)
+            cline = '{} {} --output {} --codon {}'.format(
+                shlex.quote(trimmer), shlex.quote(codon_aln), shlex.quote(output), add_paras).strip()
             process = subprocess.run(
                 cline, shell=True, capture_output=True, text=True)
             if process.returncode != 0:
@@ -282,36 +445,69 @@ class Phylogeny():
         results = {}
         trim_align_outdir = os.path.join(wd, '04.trim_alignment')
         os.makedirs(trim_align_outdir, exist_ok=True)
-        # cmds=list(self._generate_codon_alignment_commands(codon_align_outdir))
-        # with get_context('fork').Pool(self.threads,initializer=set_golbal,initargs=(logger,)) as p:
-        #     for cluster, exp_output in p.imap_unordered(self._codon_alignment, tqdm(cmds,desc=tqdm_.step(3))):
-        #         results[cluster] = exp_output
-
-        # self.results_file.append(codon_align_outdir)
+        trim_meta = os.path.join(trim_align_outdir, '.trim_meta')
+        cur_trim_meta = f"{self.add_paras_dict[4]}\t{self.basic.gcode}"
+        has_existing = any(fn.endswith('.fa') for fn in os.listdir(trim_align_outdir))
+        prev_trim_meta = None
+        if os.path.exists(trim_meta):
+            try:
+                prev_trim_meta = open(trim_meta, 'r').read().strip()
+            except OSError:
+                prev_trim_meta = None
+        if (prev_trim_meta is None and has_existing) or (prev_trim_meta is not None and prev_trim_meta != cur_trim_meta):
+            logger.warning(
+                f"Trim settings marker missing or changed ({prev_trim_meta!r} -> {cur_trim_meta!r}); clearing cached trimmed alignments.")
+            self._clear_fa_dirs(wd, ('04.trim_alignment',))
         cmds = list(self._generate_trim_alignment_commands(trim_align_outdir))
         with get_context('fork').Pool(self.threads, initializer=set_golbal, initargs=(logger,)) as p:
             for cluster, output in p.imap_unordered(self._trim_alignment, tqdm(cmds, desc=tqdm_.step(4))):
                 results[cluster] = output
+        with open(trim_meta, 'w') as fh:
+            fh.write(cur_trim_meta + '\n')
         self.results_file.append(trim_align_outdir)
         return results
 
-    def _tajimas_d_test(self, aln_file):
+    @staticmethod
+    def _tajimas_d_test(aln_file):
         # load alignment file with fasta format using biopython
         alignment = AlignIO.read(aln_file, "fasta")
-        sequences = [str(rec.seq) for rec in alignment]
+        raw_sequences = [str(rec.seq).upper() for rec in alignment]
         cluster_name = os.path.basename(aln_file).split('.')[0]
+        if len(raw_sequences) < 2:
+            return (cluster_name, ('NA', 0.0, 0.0), False)
+
+        # Drop columns containing gaps ('-') or ambiguous bases so indels do not
+        # inflate segregating sites S, Watterson's theta, or nucleotide diversity pi.
+        valid_bases = {'A', 'T', 'C', 'G'}
+        ungapped_cols = [
+            col for col in zip(*raw_sequences)
+            if all(ch in valid_bases for ch in col)
+        ]
+        if not ungapped_cols:
+            return (cluster_name, ('NA', 0.0, 0.0), False)
+
+        sequences = [''.join(chars) for chars in zip(*ungapped_cols)]
         err = False
         try:
-            # calculate tajima's D
-            tajimas_d_value = tajimas_d(sequences)
-            # calculate watterson estimator
             watterson_estimator_value = watterson_estimator(sequences)
-            # calculate pi estimator
             pi_estimator_value = pi_estimator(sequences)
-            err = False
-        except:
-            tajimas_d_value = watterson_estimator_value = pi_estimator_value = 0
+        except Exception:
+            watterson_estimator_value = 0.0
+            pi_estimator_value = 0.0
             err = True
+
+        if len(sequences) < 4:
+            # Tajima's D variance denominator requires n >= 4 sequences.
+            tajimas_d_value = 'NA'
+        else:
+            try:
+                tajimas_d_value = tajimas_d(sequences)
+            except ZeroDivisionError:
+                # Zero segregating sites (invariant alignment) -> undefined D
+                tajimas_d_value = 'NA'
+            except Exception:
+                tajimas_d_value = 'NA'
+                err = True
 
         return (cluster_name, (tajimas_d_value, watterson_estimator_value, pi_estimator_value), err)
 
@@ -323,10 +519,15 @@ class Phylogeny():
         os.makedirs(tajimas_d_outdir, exist_ok=True)
         all_files = []
         logger.info('Reading all alignment files...')
-        for each_file in os.listdir(os.path.join(wd, '04.trim_alignment')):
-            each_file = os.path.join(wd, '04.trim_alignment', each_file)
-            if os.path.isfile(each_file) and each_file.endswith('.fa'):
-                all_files.append(each_file)
+        if hasattr(self, 'trim_results') and self.trim_results:
+            for each_file in self.trim_results.values():
+                if os.path.isfile(each_file) and each_file.endswith('.fa'):
+                    all_files.append(each_file)
+        else:
+            for each_file in os.listdir(os.path.join(wd, '04.trim_alignment')):
+                each_file = os.path.join(wd, '04.trim_alignment', each_file)
+                if os.path.isfile(each_file) and each_file.endswith('.fa'):
+                    all_files.append(each_file)
         logger.info('Calculating Tajima\'s D...')
         with get_context('fork').Pool(self.threads, initializer=set_golbal, initargs=(logger,)) as p:
             for cluster, exp_output, err in p.imap_unordered(self._tajimas_d_test, tqdm(all_files, desc=tqdm_.step(5), disable=self.disable)):
@@ -419,21 +620,37 @@ class Phylogeny():
             partition_path = None
             logger.info('Partition file generation skipped (--no-partition)')
 
+        # Populate a valid sequence length so feature coordinates are never out-of-bounds
+        if concatenated_sequences:
+            first_seq = next(iter(concatenated_sequences.values()))
+            concatenated_gb.seq = Seq(re.sub(r'[^ATCG]', 'N', first_seq.upper()))
+        else:
+            concatenated_gb.seq = Seq('N' * position_offset)
         # Save the concatenated record to a GenBank file
         SeqIO.write(concatenated_gb, os.path.join(
             cat_align_outdir, 'core_gene_alignment.gb'), 'genbank')
 
+        seen_clean_names = {}
         with open(os.path.join(cat_align_outdir, 'core_gene_alignment.aln'), 'w') as fh, open(os.path.join(cat_align_outdir, 'core_gene_alignment.txt'), 'w') as fh2:
             fh2.write('#Clean_strain\tStrain\tSymbol\tInvolved_genes\n')
             for strain, seq in concatenated_sequences.items():
                 real_strain, original_strain_name = self.basic.get_real_strain_name(
                     strain)
+                if real_strain in seen_clean_names and seen_clean_names[real_strain] != original_strain_name:
+                    msg = (
+                        f"Strain name collision after sanitizing Newick characters: "
+                        f"{seen_clean_names[real_strain]!r} and {original_strain_name!r} both map to {real_strain!r}."
+                    )
+                    logger.error(msg)
+                    raise ValueError(msg)
+                seen_clean_names[real_strain] = original_strain_name
                 fh2.write(
                     f'{real_strain}\t{original_strain_name}\t{strain}\t{real_involved_clusters[strain]}\n')
                 involved = real_involved_clusters[strain]
                 if involved == 0:
-                    raise ValueError(
-                        logger.error('BUG: No sequences for strain {real_strain} in core genes. Tell me in github'))
+                    msg = f'BUG: No sequences for strain {real_strain} in core genes. Tell me in github'
+                    logger.error(msg)
+                    raise ValueError(msg)
                 seq = re.sub(r'[^ATCG-]', 'N', seq.upper())
                 record = SeqRecord(Seq(
                     seq), id=real_strain, description='')
@@ -456,30 +673,39 @@ class Phylogeny():
         extra = (add_paras or "").strip()
         model_arg = 'GTR+G'
 
+        n_strains = len(self.basic.strain_dict) if getattr(self.basic, 'strain_dict', None) else 0
+        q_aln = shlex.quote(self.first_aln)
+        q_tree = shlex.quote(tree_path)
+
         if self.tree_method == 'raxml':
             cmd = (
-                f'{sfw.raxml} --msa {self.first_aln} --model {model_arg} '
-                f'--prefix {tree_path} --all --bs-trees 100 --redo {extra}'
+                f'{shlex.quote(sfw.raxml)} --msa {q_aln} --model {model_arg} '
+                f'--prefix {q_tree} --all --bs-trees 100 --redo {extra}'
             ).strip()
             best_tree = f'{tree_path}.raxml.support'
 
         elif self.tree_method == 'fasttree':
             cmd = (
-                f'{sfw.fasttree} -nt -gtr -gamma {extra} '
-                f'-log {tree_path}.log {self.first_aln} > {tree_path}.treefile'
+                f'{shlex.quote(sfw.fasttree)} -nt -gtr -gamma {extra} '
+                f'-log {shlex.quote(f"{tree_path}.log")} {q_aln} > {shlex.quote(f"{tree_path}.treefile")}'
             ).strip()
             best_tree = f'{tree_path}.treefile'
 
         elif self.tree_method == 'iqtree':
+            bb_flags = '-bb 1000 -bnni' if n_strains >= 4 else ''
+            if 0 < n_strains < 4:
+                logger.warning(
+                    f"IQ-TREE ultrafast bootstrap requires >= 4 strains (got {n_strains}); omitting -bb 1000.")
             cmd = (
-                f'{sfw.iqtree} -s {self.first_aln} -m {model_arg} '
-                f'-pre {tree_path} -bb 1000 -bnni -redo -nt AUTO {extra}'
+                f'{shlex.quote(sfw.iqtree)} -s {q_aln} -m {model_arg} '
+                f'-pre {q_tree} {bb_flags} -redo -nt AUTO {extra}'
             ).strip()
             best_tree = f'{tree_path}.treefile'
 
         self.results_file.append(best_tree)
+        step6_inputs = [self.first_aln]
 
-        finished_status = self.check_before_run(cmd, tree_outdir)
+        finished_status = self.check_before_run(cmd, tree_outdir, input_files=step6_inputs)
         if finished_status:
             logger.warning(f"Step 6 already finished. Skip.")
         else:
@@ -487,6 +713,7 @@ class Phylogeny():
             with open(os.path.join(tree_outdir, 'work.sh'), 'w') as f:
                 f.write(cmd)
             subprocess.run(cmd, shell=True, check=True)
+            self._record_step_done(cmd, tree_outdir, input_files=step6_inputs)
 
         _tqdm.update(1)
         _tqdm.close()
@@ -500,7 +727,11 @@ class Phylogeny():
         aln_path = self.first_aln
         os.makedirs(recombination_outdir, exist_ok=True)
         add_paras = self.add_paras_dict[7]
-        cmd = f'{sfw.cfml} {add_paras} {tree_path} {aln_path} {recombination_outdir}/recombination'
+        prefix_out = f'{recombination_outdir}/recombination'
+        cmd = (
+            f'{shlex.quote(sfw.cfml)} {shlex.quote(tree_path)} '
+            f'{shlex.quote(aln_path)} {shlex.quote(prefix_out)} {add_paras}'
+        ).strip()
 
         self.results_file.append(
             f'{recombination_outdir}/recombination.ML_sequence.fasta')
@@ -513,7 +744,8 @@ class Phylogeny():
         self.results_file.append(
             f'{recombination_outdir}/recombination.labelled_tree.newick')
 
-        finished_status = self.check_before_run(cmd, recombination_outdir)
+        step7_inputs = [tree_path, aln_path]
+        finished_status = self.check_before_run(cmd, recombination_outdir, input_files=step7_inputs)
         if finished_status:
             logger.warning(f"Step 7 already finished. Skip.")
         else:
@@ -521,6 +753,7 @@ class Phylogeny():
             with open(os.path.join(recombination_outdir, 'work.sh'), 'w') as f:
                 f.write(cmd)
             subprocess.run(cmd, shell=True, check=True)
+            self._record_step_done(cmd, recombination_outdir, input_files=step7_inputs)
 
         _tqdm.update(1)
         _tqdm.close()
@@ -532,7 +765,14 @@ class Phylogeny():
         recombination_outdir = os.path.join(wd, '08.mask_recombination')
         os.makedirs(recombination_outdir, exist_ok=True)
         add_paras = self.add_paras_dict[8]
-        cmd = f'python {sfw.maskrc} {add_paras} --aln {self.first_aln} --out {recombination_outdir}/maskrc.aln --regions {recombination_outdir}/recombinant_regions.txt --svg {recombination_outdir}/recombinant_regions.svg {self.recombination_prefix}'
+        cmd = (
+            f'{shlex.quote(sys.executable)} {shlex.quote(sfw.maskrc)} {add_paras} '
+            f'--aln {shlex.quote(self.first_aln)} '
+            f'--out {shlex.quote(f"{recombination_outdir}/maskrc.aln")} '
+            f'--regions {shlex.quote(f"{recombination_outdir}/recombinant_regions.txt")} '
+            f'--svg {shlex.quote(f"{recombination_outdir}/recombinant_regions.svg")} '
+            f'{shlex.quote(self.recombination_prefix)}'
+        ).strip()
 
         self.results_file.append(f'{recombination_outdir}/maskrc.aln')
         self.results_file.append(
@@ -540,7 +780,12 @@ class Phylogeny():
         self.results_file.append(
             f'{recombination_outdir}/recombinant_regions.svg')
 
-        finished_status = self.check_before_run(cmd, recombination_outdir)
+        step8_inputs = [
+            self.first_aln,
+            f'{self.recombination_prefix}.importation_status.txt',
+            f'{self.recombination_prefix}.labelled_tree.newick',
+        ]
+        finished_status = self.check_before_run(cmd, recombination_outdir, input_files=step8_inputs)
         if finished_status:
             logger.warning(f"Step 8 already finished. Skip.")
         else:
@@ -548,6 +793,7 @@ class Phylogeny():
             with open(os.path.join(recombination_outdir, 'work.sh'), 'w') as f:
                 f.write(cmd)
             subprocess.run(cmd, shell=True, check=True)
+            self._record_step_done(cmd, recombination_outdir, input_files=step8_inputs)
 
         _tqdm.update(1)
         _tqdm.close()
@@ -565,38 +811,46 @@ class Phylogeny():
         # Use partition model when partition file is available
         has_partition = hasattr(
             self, 'partition_file') and os.path.exists(self.partition_file)
+        n_strains = len(self.basic.strain_dict) if getattr(self.basic, 'strain_dict', None) else 0
+        q_mask_aln = shlex.quote(self.maskrc_aln)
+        q_tree = shlex.quote(tree_path)
 
         if self.tree_method == 'raxml':
-            model_arg = self.partition_file if has_partition else 'GTR+G'
+            model_arg = shlex.quote(self.partition_file) if has_partition else 'GTR+G'
             cmd = (
-                f'{sfw.raxml} --msa {self.maskrc_aln} --model {model_arg} '
-                f'--prefix {tree_path} --all --bs-trees 100 --redo {extra}'
+                f'{shlex.quote(sfw.raxml)} --msa {q_mask_aln} --model {model_arg} '
+                f'--prefix {q_tree} --all --bs-trees 100 --redo {extra}'
             ).strip()
             best_tree = f'{tree_path}.raxml.support'   # 带 bootstrap 支持值的最终树
 
         elif self.tree_method == 'fasttree':
             # FastTree does not support partition models
             cmd = (
-                f'{sfw.fasttree} -nt -gtr -gamma {extra} '
-                f'-log {tree_path}.log {self.maskrc_aln} > {tree_path}.treefile'
+                f'{shlex.quote(sfw.fasttree)} -nt -gtr -gamma {extra} '
+                f'-log {shlex.quote(f"{tree_path}.log")} {q_mask_aln} > {shlex.quote(f"{tree_path}.treefile")}'
             ).strip()
             best_tree = f'{tree_path}.treefile'
 
         elif self.tree_method == 'iqtree':
+            bb_flags = '-bb 1000 -bnni' if n_strains >= 4 else ''
+            if 0 < n_strains < 4:
+                logger.warning(
+                    f"IQ-TREE ultrafast bootstrap requires >= 4 strains (got {n_strains}); omitting -bb 1000.")
             if has_partition:
                 cmd = (
-                    f'{sfw.iqtree} -s {self.maskrc_aln} -p {self.partition_file} '
-                    f'-pre {tree_path} -m MFP+MERGE -bb 1000 -bnni -redo -nt AUTO {extra}'
+                    f'{shlex.quote(sfw.iqtree)} -s {q_mask_aln} -p {shlex.quote(self.partition_file)} '
+                    f'-pre {q_tree} -m MFP+MERGE {bb_flags} -redo -nt AUTO {extra}'
                 ).strip()
             else:
                 cmd = (
-                    f'{sfw.iqtree} -s {self.maskrc_aln} -m GTR+G '
-                    f'-pre {tree_path} -bb 1000 -bnni -redo -nt AUTO {extra}'
+                    f'{shlex.quote(sfw.iqtree)} -s {q_mask_aln} -m GTR+G '
+                    f'-pre {q_tree} {bb_flags} -redo -nt AUTO {extra}'
                 ).strip()
             best_tree = f'{tree_path}.treefile'
 
         self.results_file.append(best_tree)
-        finished_status = self.check_before_run(cmd, tree_outdir)
+        step9_inputs = [self.maskrc_aln] + ([self.partition_file] if has_partition else [])
+        finished_status = self.check_before_run(cmd, tree_outdir, input_files=step9_inputs)
         if finished_status:
             logger.warning(f"File already exists {best_tree}. Skip.")
         else:
@@ -604,6 +858,7 @@ class Phylogeny():
             with open(os.path.join(tree_outdir, 'work.sh'), 'w') as f:
                 f.write(cmd)
             subprocess.run(cmd, shell=True, check=True)
+            self._record_step_done(cmd, tree_outdir, input_files=step9_inputs)
         # build root use midpoint
         tree = Tree(best_tree)
         mid = tree.get_midpoint_outgroup()
@@ -611,7 +866,8 @@ class Phylogeny():
 
         root_tree_path = os.path.join(
             tree_outdir, 'reconstructed_tree.rooted.treefile')
-        tree.write(format=1, outfile=root_tree_path)
+        # format=0 preserves branch lengths AND internal node support values (bootstraps / SH-aLRT)
+        tree.write(format=0, outfile=root_tree_path)
         logger.info(
             f'The tree was rooted using midpoint rooting and saved to {root_tree_path}.')
         self.results_file.append(root_tree_path)
@@ -625,7 +881,13 @@ class Phylogeny():
         clustering_outdir = os.path.join(wd, '10.genetic_clustering')
         os.makedirs(clustering_outdir, exist_ok=True)
         add_paras = self.add_paras_dict[10]
-        cmd = f'Rscript {sfw.fastbaps} {add_paras} --input {self.maskrc_aln} --phylogeny {self.masked_tree} --out {clustering_outdir}/fastbaps_clusters.csv --threads {self.threads} --levels {self.fastbaps_levels} --prior {self.fastbaps_prior}'
+        cmd = (
+            f'Rscript {shlex.quote(sfw.fastbaps)} {add_paras} '
+            f'--input {shlex.quote(self.maskrc_aln)} '
+            f'--phylogeny {shlex.quote(self.masked_tree)} '
+            f'--out {shlex.quote(f"{clustering_outdir}/fastbaps_clusters.csv")} '
+            f'--threads {self.threads} --levels {self.fastbaps_levels} --prior {self.fastbaps_prior}'
+        ).strip()
         subprocess.run(cmd, shell=True, check=True)
         logger.info(f'Run [{cmd}]')
 
@@ -675,7 +937,7 @@ class Phylogeny():
     def dump_results(self):
         for i, source_path in enumerate(self.results_file):
             source_file_name = os.path.basename(source_path)
-            target_path = os.path.join(self.basic.outdir, source_file_name)
+            target_path = os.path.join(self.outdir, source_file_name)
             if not os.path.exists(target_path):
                 os.symlink(source_path, target_path)
                 logger.success(f"result [{i+1}]: {target_path}")

@@ -24,6 +24,9 @@ def launch(args: argparse.Namespace):
 
 
 def merge_portal(args):
+    if os.path.realpath(args.outdir) in (os.path.realpath(args.dir_a), os.path.realpath(args.dir_b)):
+        raise ValueError(
+            "Output directory (--outdir) must be different from --dir_a and --dir_b to avoid overwriting input files.")
     set_verbosity_level(args.outdir, args.verbose,
                         args.debug, 'partition')
 

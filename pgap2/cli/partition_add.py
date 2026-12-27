@@ -23,6 +23,9 @@ def launch(args: argparse.Namespace):
 
 
 def add_portal(args):
+    if os.path.realpath(args.outdir) == os.path.realpath(args.previous):
+        raise ValueError(
+            "Output directory (--outdir) must be different from --previous directory to avoid overwriting input files.")
     set_verbosity_level(args.outdir, args.verbose,
                         args.debug, 'partition')
 
@@ -60,7 +63,7 @@ def add_cmd(subparser: _SubParsersAction):
     subparser_add.add_argument(
         '--outdir', '-o', required=False, help='Output directory', default='.',)
     subparser_add.add_argument(
-        '--previous', '-p', required=False, help='The previous PGAP2 result directory, used to resume the partition step quickly.', default=None,)
+        '--previous', '-p', required=True, help='The previous PGAP2 result directory, used to resume the partition step quickly.')
     subparser_add.add_argument('--aligner', required=False, type=str,
                                default='diamond', choices=('diamond', 'blastp'), help='The aligner used to pairwise alignment.')
     subparser_add.add_argument('--clust_method', required=False, type=str,

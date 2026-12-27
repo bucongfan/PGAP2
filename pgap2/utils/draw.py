@@ -1,4 +1,5 @@
 import os
+import shlex
 import tempfile
 import numpy as np
 from loguru import logger
@@ -62,14 +63,20 @@ def preprocess_species_pie(darb_dict, sp):
     from pyecharts.charts import Pie
     inner_data = []
     outer_data = []
-    num_outlier_ani = len(darb_dict['ani'])
-    num_outlier_sgl = len(darb_dict['single_gene'])
+    ani_set = set(darb_dict['ani'])
+    sgl_set = set(darb_dict['single_gene'])
+    both_set = ani_set & sgl_set
+    num_outlier_ani = len(ani_set - both_set)
+    num_outlier_sgl = len(sgl_set - both_set)
+    num_outlier_both = len(both_set)
     num_strain = len(sp.strain_dict)
-    num_pass = num_strain-num_outlier_ani-num_outlier_sgl
+    num_pass = max(0, num_strain - len(ani_set | sgl_set))
     inner_data.append(['Total', num_strain])
     outer_data.append(['pass', num_pass])
     outer_data.append(['outlier-ani', num_outlier_ani])
     outer_data.append(['outlier-single', num_outlier_sgl])
+    if num_outlier_both:
+        outer_data.append(['outlier-both', num_outlier_both])
     pie = Pie()
     pie.add(
         series_name="Species",
@@ -231,7 +238,12 @@ def calculate_edges(min_val, max_val, num_bins):
 def calculate_logedges(min_val, max_val, num_bins):
     edges = np.logspace(np.log10(min_val), np.log10(
         max_val), num_bins + 1).tolist()
-    return sorted(edges)
+    edges = sorted(edges)
+    # Pin exact boundary values so IEEE-754 log10/10**x roundoff never drops
+    # substituted zero-variance points (== min_val) or the maximum value.
+    edges[0] = float(min_val)
+    edges[-1] = float(max_val)
+    return edges
     # edges = np.linspace(min_val, max_val, num_bins + 1).tolist()
     # return sorted([round(_, 5) for _ in edges])
 
@@ -239,16 +251,17 @@ def calculate_logedges(min_val, max_val, num_bins):
 
 
 def calculate_counts(data, edges):
-    # initialize the result with 1 for each edge except the last one
+    # Initialize each bin with a +1 pseudocount so downstream log-scale y-axes
+    # (pyecharts, draw_post_stat.r scale_y_log10, PGAP2-Web StatAttrCard) never take log(0).
     result = OrderedDict({edge: 1 for edge in edges[:-1]})
     for value in data:
+        if value == edges[-1]:
+            result[edges[-2]] += 1
+            continue
         for i in range(len(edges) - 1):
             if edges[i] <= value < edges[i + 1]:
                 result[edges[i]] += 1
                 break
-             # check if the value is exactly equal to the last edge
-            if value == edges[-1]:
-                result[edges[-2]] += 1
     return list(result.values())
 
 # Function to format edges for x-axis labels in customized histograms
@@ -276,17 +289,20 @@ def postprocess_attr_line(benchmark_stat: dict, para_id, attr_name, ofh):
     elif attr_name == 'var':
         pseudo_min = 1
         for pangroup, pangroup_stat in benchmark_stat.items():
-            for i, value in enumerate(pangroup_stat):
+            for value in pangroup_stat:
                 if value < pseudo_min and value != 0:
                     pseudo_min = value
         pseudo_min = pseudo_min/10
-        # substitute 0 with a pseudo value in benchmark_stat
+        # substitute 0 with a pseudo value on a local copy
+        stat_copy = {}
         for pangroup, pangroup_stat in benchmark_stat.items():
-            for i, value in enumerate(pangroup_stat):
-                if value == 0:
-                    pangroup_stat[i] = pseudo_min
-        edges = calculate_logedges(
-            pseudo_min, max(chain.from_iterable(benchmark_stat.values())), 10)
+            stat_copy[pangroup] = [pseudo_min if v == 0 else v for v in pangroup_stat]
+        benchmark_stat = stat_copy
+        all_vals = list(chain.from_iterable(benchmark_stat.values()))
+        max_val = max(all_vals) if all_vals else pseudo_min * 10
+        if max_val <= pseudo_min:
+            max_val = pseudo_min * 10
+        edges = calculate_logedges(pseudo_min, max_val, 10)
         real_edges = edges_for_xaxis(edges)
 
     elif attr_name == 'uni':
@@ -551,11 +567,11 @@ def preprocess_gene_length_box(genome_attr_dict, sp: Species):
             formatter=JsCode(
                 """function(param) { return [
                             'Strain ' + param.name + ': ',
-                            'upper: ' + param.data[0],
-                            'Q1: ' + param.data[1],
-                            'median: ' + param.data[2],
-                            'Q3: ' + param.data[3],
-                            'lower: ' + param.data[4]
+                            'upper: ' + param.data[5],
+                            'Q3: ' + param.data[4],
+                            'median: ' + param.data[3],
+                            'Q1: ' + param.data[2],
+                            'lower: ' + param.data[1]
                         ].join('<br/>') }"""
             )
         ),
@@ -698,6 +714,19 @@ def preprocess_gene_code_heatmap(sp):
 # Function to postprocess new clusters box plot data
 
 
+def _prepare_boxplot_five_num(items):
+    """Compute [min, Q1, median, Q3, max] per bin without pyecharts' len<=2 IndexError."""
+    data = []
+    for item in items:
+        clean = [float(v) for v in item if v != 'NA' and v is not None]
+        if not clean:
+            data.append([])
+        else:
+            q = np.percentile(clean, [0, 25, 50, 75, 100])
+            data.append([round(float(x), 4) for x in q])
+    return data
+
+
 def postprocess_newclusters_box(pan_profile):
     '''
     pan_profile=[[sampling number],[core_list],[pan_list]]
@@ -705,7 +734,7 @@ def postprocess_newclusters_box(pan_profile):
     from pyecharts.charts import Boxplot
     boxplot = Boxplot()
     boxplot.add_xaxis(xaxis_data=pan_profile[0])
-    boxplot.add_yaxis("", y_axis=boxplot.prepare_data(pan_profile[1]))
+    boxplot.add_yaxis("", y_axis=_prepare_boxplot_five_num(pan_profile[1]))
     boxplot.set_global_opts(
         title_opts=opts.TitleOpts(title="New clusters"),
         toolbox_opts=opts.ToolboxOpts(orient='horizontal', pos_bottom="bottom", pos_right="right",
@@ -721,7 +750,7 @@ def postprocess_newclusters_box(pan_profile):
             name='New Gene Cluster Number',
             type_="value",
             name_location='middle', name_gap=50,
-            min_=min(pan_profile[1][-1]),
+            min_=min((min(b) for b in pan_profile[1] if b), default=0),
             name_textstyle_opts=opts.TextStyleOpts(font_size='14',),
             axistick_opts=opts.AxisTickOpts(is_show=False),
             splitline_opts=opts.SplitLineOpts(is_show=False),),
@@ -742,9 +771,9 @@ def postprocess_profile_box(pan_profile):
     from pyecharts.charts import Boxplot
     boxplot = Boxplot().add_xaxis(xaxis_data=pan_profile[0])
     boxplot.add_yaxis(
-        "Core genome", y_axis=boxplot.prepare_data(pan_profile[1]))
+        "Core genome", y_axis=_prepare_boxplot_five_num(pan_profile[1]))
     boxplot.add_yaxis(
-        "Pan genome", y_axis=boxplot.prepare_data(pan_profile[2]))
+        "Pan genome", y_axis=_prepare_boxplot_five_num(pan_profile[2]))
     boxplot.set_global_opts(
         title_opts=opts.TitleOpts(title="Pangenome curve"),
         toolbox_opts=opts.ToolboxOpts(orient='horizontal', pos_bottom="bottom", pos_right="right",
@@ -760,7 +789,7 @@ def postprocess_profile_box(pan_profile):
             name='Clusters',
             type_="value",
             name_location='middle', name_gap=50,
-            min_=min(pan_profile[1][-1]),
+            min_=min((min(b) for b in pan_profile[1] if b), default=0),
             name_textstyle_opts=opts.TextStyleOpts(font_size='14',),
             axistick_opts=opts.AxisTickOpts(is_show=False),
             splitline_opts=opts.SplitLineOpts(is_show=False),),
@@ -833,8 +862,8 @@ def postprocess_group_freq(group_freq):
                 ['Strict core [1.0, 1.0]', pan_group['Strict_core']],
                 ['Core [0.99, 1.0)', pan_group['Core']],
                 ['Soft core [0.95, 0.99)', pan_group['Soft_core']],
-                ['Shell (0.15, 0.95)', pan_group['Shell']],
-                ['Cloud [0.0, 0.15]', pan_group['Cloud']],
+                ['Shell [0.15, 0.95)', pan_group['Shell']],
+                ['Cloud (0.0, 0.15)', pan_group['Cloud']],
             ],
             center=["50%", "45%"],
             radius="38%",
@@ -972,7 +1001,7 @@ def preprocess_draw_vector(**kwargs):
             f'No preprocess.gene_code.csv found in {outdir}')
     single_file = '--single_file' if single_file else ''
     run_command(
-        f"Rscript {sfw} -a {input_prep} -b {input_code} -o {outdir} --ani_thre {ani_threshold} {single_file}")
+        f"Rscript {shlex.quote(sfw)} -a {shlex.quote(input_prep)} -b {shlex.quote(input_code)} -o {shlex.quote(outdir)} --ani_thre {ani_threshold} {single_file}".strip())
 
 # Function to postprocess draw vector data
 
@@ -989,7 +1018,8 @@ def postprocess_draw_vector(**kwargs):
             raise FileNotFoundError(
                 f'No postprocess.stat_attrs.tsv found in {outdir}')
         single_file = '--single_file' if single_file else ''
-        run_command(f"Rscript {sfw} -a {input_file} -o {outdir} {single_file}")
+        run_command(
+            f"Rscript {shlex.quote(sfw)} -a {shlex.quote(input_file)} -o {shlex.quote(outdir)} {single_file}".strip())
     elif target == 'profile':
         input_files = (os.path.join(outdir, 'postprocess.pan_group_stat.tsv'),
                        os.path.join(
@@ -1006,7 +1036,7 @@ def postprocess_draw_vector(**kwargs):
         (input_a, input_b, input_c, input_d, input_e) = input_files
         single_file = '--single_file' if single_file else ''
         run_command(
-            f"Rscript {sfw} -a {input_a} -b {input_b} -c {input_c} -d {input_d} -e {input_e} -o {outdir} {single_file}")
+            f"Rscript {shlex.quote(sfw)} -a {shlex.quote(input_a)} -b {shlex.quote(input_b)} -c {shlex.quote(input_c)} -d {shlex.quote(input_d)} -e {shlex.quote(input_e)} -o {shlex.quote(outdir)} {single_file}".strip())
     else:
         logger.error(f'Invalid target: {target}')
 
@@ -1094,6 +1124,7 @@ def postprocess_draw(**kwargs):
     output_html = f"{outdir}/postprocess_{target}.html"
 
     fd, fname = tempfile.mkstemp(dir=outdir, suffix='.html')
+    os.close(fd)
     try:
         page.render(fname)
         Page.save_resize_html(
@@ -1135,11 +1166,13 @@ def preprocess_draw(outlier_dict, outdir, sp, genome_attr_dict):
     page.add(half_core_line)
     page.page_title = 'PGAP2 Preprocess'
 
+    output_html = f"{outdir}/preprocess_results.html"
     fd, fname = tempfile.mkstemp(dir=outdir, suffix='.html')
+    os.close(fd)
     try:
         page.render(fname)
         Page.save_resize_html(
-            fname, cfg_dict=preprocess_cfg_dict, dest=f"{outdir}/preprocess_results.html")
+            fname, cfg_dict=preprocess_cfg_dict, dest=output_html)
     finally:
         os.remove(fname)
-    return f"{outdir}/pgap2.preprocess.html"
+    return output_html

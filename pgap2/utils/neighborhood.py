@@ -131,7 +131,7 @@ def main(
     prefix = "pgap2.neighborhood"
     write_neighborhood_tsv(neighborhoods, pg, G, outdir, prefix)
     write_neighborhood_detail_tsv(neighborhoods, pg, G, outdir, prefix)
-    write_neighborhood_gml(neighborhoods, outdir, prefix)
+    write_neighborhood_gml(neighborhoods, outdir, prefix, G=G)
 
     logger.success(
         f"Conserved gene neighborhood analysis complete. "

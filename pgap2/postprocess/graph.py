@@ -30,6 +30,7 @@ Usage
 
 import os
 import re
+import html
 import json
 import math
 import argparse
@@ -41,6 +42,25 @@ from loguru import logger
 from argparse import ArgumentParser, _SubParsersAction
 
 from pgap2.utils.supply import set_verbosity_level
+
+
+def _gml_format_float(val) -> str:
+    """Format a float so ``nx.read_gml`` always parses it as a GML real token."""
+    v = float(val)
+    if math.isnan(v):
+        return "NAN"
+    if math.isinf(v):
+        return "+INF" if v > 0 else "-INF"
+    s = repr(v)
+    if "." not in s:
+        if "e" in s:
+            mant, exp = s.split("e", 1)
+            return f"{mant}.0e{exp}"
+        if "E" in s:
+            mant, exp = s.split("E", 1)
+            return f"{mant}.0E{exp}"
+        return f"{s}.0"
+    return s
 
 
 def parse_gml(gml_path: str) -> Tuple[Dict[int, str], List[Tuple[int, int]]]:
@@ -259,11 +279,12 @@ def compute_layout(
         adj[s].add(t)
         adj[t].add(s)
 
-    # 4. Identify reference nodes and assign ref_pos from gene_order
-    #    A node belongs to the reference if *any* of its gene indices has
-    #    strain_idx == ref_strain_idx.
-    ref_node_pos: Dict[int, float] = {}  # node_id → ref_pos (gene_order)
+    # 4. Identify reference nodes and assign ref_pos from (contig_idx, gene_order)
+    #    using cumulative contig offsets so multi-contig/plasmid genomes do not
+    #    collapse different contigs onto the same coordinate range.
     node_gene_indices: Dict[int, List[str]] = {}  # node_id → [gene_index, ...]
+    raw_ref_hits: Dict[int, List[Tuple[int, int]]] = collections.defaultdict(list)
+    contig_max_order: Dict[int, int] = collections.defaultdict(int)
 
     for nid, label in nodes_raw.items():
         indices = expand_label(label)
@@ -271,14 +292,24 @@ def compute_layout(
         for gi in indices:
             parts = gi.split(":")
             if len(parts) == 3 and int(parts[0]) == ref_strain_idx:
+                contig_idx = int(parts[1])
                 gene_order = int(parts[2])
-                # If multiple ref genes in same node, take mean position
-                if nid in ref_node_pos:
-                    ref_node_pos[nid] = (ref_node_pos[nid] + gene_order) / 2.0
-                else:
-                    ref_node_pos[nid] = float(gene_order)
+                raw_ref_hits[nid].append((contig_idx, gene_order))
+                if gene_order > contig_max_order[contig_idx]:
+                    contig_max_order[contig_idx] = gene_order
 
-    genome_length = max(ref_node_pos.values()) + 1 if ref_node_pos else 1
+    contig_offsets: Dict[int, int] = {}
+    running_offset = 0
+    for cidx in sorted(contig_max_order.keys()):
+        contig_offsets[cidx] = running_offset
+        running_offset += contig_max_order[cidx] + 1
+
+    ref_node_pos: Dict[int, float] = {}
+    for nid, hits in raw_ref_hits.items():
+        positions = [contig_offsets[c] + g for c, g in hits]
+        ref_node_pos[nid] = sum(positions) / len(positions)
+
+    genome_length = max(running_offset, 1) if ref_node_pos else 1
     logger.info(
         f"  Reference nodes: {len(ref_node_pos)}, genome length: {int(genome_length)}")
 
@@ -603,7 +634,21 @@ def _build_gene_to_cluster_map(clusters: List[dict]) -> Dict[str, int]:
 
 
 def _gml_escape(s: str) -> str:
-    return s.replace('"', '').replace("\\", "\\\\")
+    """Escape a string into valid 7-bit ASCII GML format (HTML/XML entities)."""
+    out = []
+    for ch in s:
+        code = ord(ch)
+        if ch == "&":
+            out.append("&amp;")
+        elif ch == '"':
+            out.append("&quot;")
+        elif ch in ("\r", "\n"):
+            out.append(" ")
+        elif code > 127:
+            out.append(f"&#{code};")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _clean_bracket_str(s: str) -> str:
@@ -824,10 +869,10 @@ def generate_annotated_gml(
             fh.write(f"    involved_gene {involved_gene}\n")
             fh.write(f"    para_gene {para_gene}\n")
             fh.write(f"    paralogs {paralogs}\n")
-            fh.write(f"    min {min_val}\n")
-            fh.write(f"    mean {mean_val}\n")
-            fh.write(f"    var {var_val}\n")
-            fh.write(f"    uni {uni_val}\n")
+            fh.write(f"    min {_gml_format_float(min_val)}\n")
+            fh.write(f"    mean {_gml_format_float(mean_val)}\n")
+            fh.write(f"    var {_gml_format_float(var_val)}\n")
+            fh.write(f"    uni {_gml_format_float(uni_val)}\n")
             fh.write(f'    genomeIDs "{genome_ids}"\n')
             fh.write(f'    geneIDs "{gene_ids}"\n')
             fh.write(f'    members "{members}"\n')
@@ -926,9 +971,9 @@ def compute_igraph_layout(
                 m = re.match(r'(\w+)\s+(.*)', line)
                 if m:
                     key, val = m.group(1), m.group(2)
-                    # Strip quotes
+                    # Strip quotes and decode GML HTML entities
                     if val.startswith('"') and val.endswith('"'):
-                        val = val[1:-1]
+                        val = html.unescape(val[1:-1])
                     else:
                         # Try int / float
                         try:
@@ -948,6 +993,21 @@ def compute_igraph_layout(
     logger.info(f"  Nodes: {n_nodes}, Edges: {len(edge_list)}")
 
     # ---- 2. Build igraph Graph ----
+    if n_nodes == 0:
+        os.makedirs(os.path.dirname(os.path.abspath(output_json_path)), exist_ok=True)
+        result = {
+            "canvas": {"width": 4000.0, "height": 4000.0},
+            "total_nodes": 0,
+            "total_edges": 0,
+            "groups": {},
+            "algorithm": algorithm,
+            "nodes": [],
+            "edges": [],
+        }
+        with open(output_json_path, "w", encoding="utf-8") as fh:
+            json.dump(result, fh)
+        return output_json_path
+
     g = ig.Graph(n=n_nodes, directed=False)
     ig_edges = []
     ig_weights = []
@@ -955,7 +1015,8 @@ def compute_igraph_layout(
         si, ti = id_to_idx.get(s), id_to_idx.get(t)
         if si is not None and ti is not None:
             ig_edges.append((si, ti))
-            ig_weights.append(ea.get("size", 1))
+            w = ea.get("size", 1)
+            ig_weights.append(max(float(w), 1e-6))
     g.add_edges(ig_edges)
     g.es["weight"] = ig_weights
 

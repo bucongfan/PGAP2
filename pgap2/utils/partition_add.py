@@ -1,22 +1,46 @@
 import os
+import shlex
 import pickle
+import shutil
 import argparse
 import networkx as nx
 
 from tqdm import tqdm
 from loguru import logger
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 
 from pgap2.lib.tree import Tree
 from pgap2.lib.basic import Basic
 from pgap2.lib.pklcheck import PklCheck
 from pgap2.lib.pangenome import Pangenome
 
-from pgap2.utils.supply import tqdm_
+from pgap2.utils.supply import sfw, tqdm_, run_command
 from pgap2.utils.generate_tree import generate_tree
 from pgap2.utils.gene_retriever import retrieve_gene
 from pgap2.utils.arrangement_detector import merge_by_synteny
-from pgap2.utils.data_loader import file_parser, get_file_dict
+from pgap2.utils.data_loader import (
+    file_parser, filter_file_dict, fingerprint_file_dict, get_file_dict,
+    normalize_file_dict, project_output_fingerprints, rebind_cached_project,
+)
+
+
+def _previous_dir_provenance(previous_dir: str, strain_dict: dict) -> dict:
+    """Build a provenance signature for ``previous_dir`` and its strain index order."""
+    fingerprints = {}
+    for fname in ('basic.pkl', 'preprocess.pkl', 'graph.pkl'):
+        fpath = os.path.join(previous_dir, fname)
+        if os.path.exists(fpath):
+            st = os.stat(fpath)
+            fingerprints[fname] = (st.st_size, st.st_mtime_ns)
+        else:
+            fingerprints[fname] = None
+    return {
+        'previous_dir': os.path.realpath(previous_dir),
+        'previous_strain_map': {
+            idx: s.strain_name for idx, s in strain_dict.items()
+        },
+        'fingerprints': fingerprints,
+    }
 
 from pgap2.utils.partition import (
     generate_network, get_pan_clust, merge_by_similarity,
@@ -160,12 +184,16 @@ def merge_files(previous_file: str, current_file: str, output_file: str, skip_he
 
 def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method: str, falen: int, threads: int, id_attr_key: str, type_filter: str, annot: bool, gcode: int, retrieve: bool, disable: bool):
 
+    if os.path.realpath(outdir) == os.path.realpath(previous_dir):
+        raise ValueError(
+            "Output directory (--outdir) must be different from --previous directory to avoid overwriting input files.")
+
     # Load previous parameters
     logger.info(f'Loading parameters from {previous_dir}/basic.pkl')
     with open(f'{previous_dir}/basic.pkl', 'rb') as fh:
         previous: PklCheck = pickle.load(fh)
         basic = previous.data_dump('basic')
-        params = basic.params
+        params = dict(basic.params) if basic.params else {}
 
     # Log current arguments
     logger.info('Current arguments:')
@@ -191,6 +219,22 @@ def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method:
         if key in params and params[key] != current_args[key]:
             logger.warning(
                 f"Parameter mismatch: {key} (Previous: {params[key]}, Current: {current_args[key]})")
+
+    if retrieve:
+        missing_refs = []
+        for idx in sorted(basic.strain_dict.keys()):
+            ref_path = os.path.join(
+                previous_dir, 'genome_index', str(idx // 1000), str(idx), 'ref.fa')
+            if not os.path.exists(ref_path):
+                missing_refs.append(f"{basic.strain_dict[idx].strain_name} ({ref_path})")
+        if missing_refs:
+            msg = (
+                f"Cannot run 'pgap2 add --retrieve': previous directory {previous_dir} "
+                f"is missing genome_index reference files for {len(missing_refs)} strain(s) "
+                f"(first missing: {missing_refs[0]}). Re-run the base project with --retrieve (or prep) first."
+            )
+            logger.error(msg)
+            raise FileNotFoundError(msg)
 
     evalue = params['evalue']
     hconf_thre = params['hconf_thre']
@@ -277,12 +321,20 @@ def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method:
             previous: PklCheck = pickle.load(fh)
             logger.info(f'Check the previous file parameters...')
             decode_status = previous.decode(
-                orth_id=orth_id, para_id=para_id, dup_id=dup_id, accurate=accurate, coverage=coverage, id_attr_key=id_attr_key, type_filter=type_filter, LD=LD, AS=AS, AL=AL, evalue=evalue, aligner=aligner, clust_method=clust_method, falen=falen, annot=annot, retrieve=retrieve,)
+                orth_id=orth_id, para_id=para_id, dup_id=dup_id, accurate=accurate, coverage=coverage, id_attr_key=id_attr_key, type_filter=type_filter, LD=LD, AS=AS, AL=AL, evalue=evalue, aligner=aligner, clust_method=clust_method, falen=falen, annot=annot, retrieve=retrieve, gcode=gcode, max_targets=max_targets,)
             if decode_status:
                 # success
                 pg = previous.data_dump('pangenome')
                 tree = previous.data_dump('tree')
                 previous_file_dict = previous.data_dump('file_dict')
+
+                # Build expected merged file_dict (previous strains + parseable new strains)
+                valid_new_files = filter_file_dict(file_dict, annot=annot, warn=False)
+                expected_file_dict = OrderedDict()
+                for s in basic.strain_dict.values():
+                    expected_file_dict[s.strain_name] = {}
+                for k, v in valid_new_files.items():
+                    expected_file_dict[k] = v
 
                 # Consistency check: pg.strain_num must match file_dict
                 if pg.strain_num != len(previous_file_dict):
@@ -295,53 +347,73 @@ def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method:
                     raise ValueError(
                         f'Inconsistent preprocess.pkl: strain count mismatch between pangenome ({pg.strain_num}) and file_dict ({len(previous_file_dict)})')
 
-                if previous_file_dict != file_dict:
-                    logger.warning(
-                        f'File structure has changed')
+                expected_provenance = _previous_dir_provenance(
+                    previous_dir, basic.strain_dict)
+                cached_provenance = previous.main_data.get('add_meta')
+                cached_strain_map_matches = all(
+                    idx in pg.strain_dict and pg.strain_dict[idx].strain_name == sname
+                    for idx, sname in expected_provenance['previous_strain_map'].items()
+                )
+                provenance_changed = (
+                    cached_provenance != expected_provenance
+                    or not cached_strain_map_matches
+                )
+                norm_prev_files = normalize_file_dict(previous_file_dict)
+                norm_new_files = normalize_file_dict(valid_new_files)
+                new_strain_files_changed = any(
+                    norm_prev_files.get(k) != v for k, v in norm_new_files.items()
+                )
+                cached_new_fp = previous.main_data.get('new_input_fingerprints')
+                expected_new_fp = fingerprint_file_dict(valid_new_files)
+                cached_out_fp = previous.main_data.get('output_fingerprints')
+                content_changed = (
+                    cached_new_fp != expected_new_fp
+                    or cached_out_fp != project_output_fingerprints(outdir)
+                )
+                if (set(previous_file_dict.keys()) != set(expected_file_dict.keys())
+                        or new_strain_files_changed
+                        or provenance_changed
+                        or content_changed):
+                    if provenance_changed:
+                        logger.warning(
+                            f'Previous project provenance or strain index order changed relative to cached {outdir}/preprocess.pkl')
+                    elif content_changed:
+                        logger.warning(
+                            f'Input file contents or paired summary files changed relative to cached {outdir}/preprocess.pkl')
+                    else:
+                        logger.warning(
+                            f'File structure has changed relative to cached {outdir}/preprocess.pkl')
                     total_name = list(previous_file_dict.keys(
-                    )) + [k for k in file_dict.keys() if k not in previous_file_dict]
+                    )) + [k for k in expected_file_dict.keys() if k not in previous_file_dict]
 
                     max_width = max(
                         [len(name) for name in total_name+['Previous', 'Current']])+2
                     logger.warning(
                         f'{"Previous":<{max_width}}\t{"Current":<{max_width}}')
                     logger.warning(f'{"-"*(max_width*2)}')
-                    new_add = 0
-                    loaded_count = 0
                     for strain in total_name:
-                        cur_name = strain if strain in file_dict else ''
+                        cur_name = strain if strain in expected_file_dict else ''
                         pre_name = strain if strain in previous_file_dict else ''
-                        if cur_name != pre_name:  # empty
+                        if cur_name != pre_name:  # added or removed strain
                             logger.warning(
                                 f'{pre_name:<{max_width}}\t{cur_name:<{max_width}}')
-                        if cur_name and not pre_name:
-                            new_add += 1
-                        else:
-                            loaded_count += 1
                     logger.warning(f'{"-"*(max_width*2)}')
                     len_prev = len(previous_file_dict)
-                    len_cur = len(file_dict)
+                    len_cur = len(expected_file_dict)
                     logger.warning(
                         f'{len_prev:<{max_width}}\t{len_cur:<{max_width}}')
-
-                    if new_add:
-                        logger.warning(
-                            f'Total {new_add} new strain added. Make sure the preprocess.pkl I loaded is the right one!!!')
-                        logger.warning(
-                            f'I will reload the file structure from the current input: {indir}')
-                        decode_status = False
-                    if loaded_count < 2:
-                        logger.error(
-                            f'Loaded file has less than 2 strains, it is not a valid file that may cause the --exclude_outlier parameter in preprocess step filtered much strains')
-                        logger.error(
-                            'Please check the input file quality and rerun the preprocess step or just begin from the partition step')
-                        raise ValueError('Invalid preprocess.pkl file')
-
-                    if decode_status:
-                        file_dict = previous_file_dict
+                    logger.warning(
+                        f'Cached preprocess.pkl does not match the current base project or strain set; '
+                        f'rebuilding from {previous_dir} and {indir}.')
+                    decode_status = False
                 else:
-                    logger.info(
-                        f'Load previous file structure from {outdir}/pgap2.pkl')
+                    if not rebind_cached_project(
+                            pg, tree, outdir=outdir, aligner=aligner, threads=threads,
+                            disable=disable, need_genome_index=retrieve, need_mpi=retrieve):
+                        decode_status = False
+                    else:
+                        logger.info(
+                            f'Load previous file structure from {outdir}/preprocess.pkl')
 
                 if decode_status:
                     total_bad_gene_num = 0
@@ -358,12 +430,13 @@ def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method:
                     for _ in tqdm([dup_id, orth_id], unit=f" clust iteration", disable=disable, desc=tqdm_.step(2)):
                         ...
 
-                    # Get the new strain index (it's the last one added)
-                    # Load previous_dir pangenome to get the original strain count
+                    # Get the new strain starting index from previous_dir pangenome
                     with open(f'{previous_dir}/preprocess.pkl', 'rb') as prev_fh:
                         prev_pkl: PklCheck = pickle.load(prev_fh)
                         prev_pg = prev_pkl.data_dump('pangenome')
-                        start_strain_index = prev_pg.strain_num
+                        start_strain_index = (
+                            max(prev_pg.strain_dict.keys()) + 1
+                            if prev_pg.strain_dict else 0)
                         logger.info(f'New strain index: {start_strain_index}')
             else:
                 logger.warning(
@@ -375,6 +448,9 @@ def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method:
         If the previous preprocess.pkl file is not found or the parameters are not match,
         it will load the strain from the input directory and create a new pangenome object.
         '''
+        stale_pkl = f'{outdir}/preprocess.pkl'
+        if os.path.exists(stale_pkl):
+            os.remove(stale_pkl)
         # load new genome(s)
         logger.info(f'Load {num_new_genomes} strain(s) from {indir}')
 
@@ -383,14 +459,48 @@ def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method:
             previous_pkl: PklCheck = pickle.load(fh)
             previous_pg = previous_pkl.data_dump('pangenome')
             previous_tree = previous_pkl.data_dump('tree')
-            start_strain_index = previous_pg.strain_num
+            previous_file_dict_src = previous_pkl.data_dump('file_dict')
+            start_strain_index = (
+                max(previous_pg.strain_dict.keys()) + 1
+                if previous_pg.strain_dict else 0)
             logger.info(f'Starting strain index: {start_strain_index}')
 
-        # Parse new genome(s) with correct starting index
+        # Parse ONLY deduplicated new genome(s) with correct starting index
         new_pg = file_parser(
             indir=indir, outdir=outdir, annot=annot, threads=threads, disable=disable,
             retrieve=retrieve, falen=falen, gcode=gcode, id_attr_key=id_attr_key,
-            type_filter=type_filter, prefix='partition', start_index=start_strain_index, run_type='add')
+            type_filter=type_filter, prefix='partition', start_index=start_strain_index,
+            run_type='add', file_dict=file_dict)
+        num_new_genomes = new_pg.strain_num
+        if num_new_genomes == 0:
+            logger.error(
+                f'No valid new strain could be parsed from {indir}. Aborting add to avoid reusing stale files in {outdir}.')
+            raise ValueError(
+                f'No valid new strain loaded from {indir}.')
+
+        # Copy previous genome_index directories for retrieve mode (after file_parser
+        # recreates outdir/genome_index for the newly added strains)
+        if retrieve:
+            genome_idx_prev = f'{previous_dir}/genome_index'
+            genome_idx_out = f'{outdir}/genome_index'
+            if os.path.exists(genome_idx_prev):
+                os.makedirs(genome_idx_out, exist_ok=True)
+                for idx in sorted(previous_pg.strain_dict.keys()):
+                    dir_idx = str(idx // 1000)
+                    src = os.path.join(genome_idx_prev, dir_idx, str(idx))
+                    dst = os.path.join(genome_idx_out, dir_idx, str(idx))
+                    if os.path.isdir(src):
+                        if os.path.exists(dst):
+                            shutil.rmtree(dst)
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        shutil.copytree(src, dst)
+                        dst_ref = os.path.join(dst, 'ref.fa')
+                        dst_mpi = os.path.join(dst, 'ref.mpi')
+                        if (os.path.exists(dst_ref) and os.path.getsize(dst_ref) > 0
+                                and not os.path.exists(dst_mpi)):
+                            run_command(
+                                f"{shlex.quote(sfw.miniprot)} -t 1 -d {shlex.quote(dst_mpi)} {shlex.quote(dst_ref)}")
+
         # Merge previous pangenome with new pangenome
         pg = merge_pangenome(previous_pg, new_pg)
 
@@ -423,13 +533,27 @@ def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method:
         logger.info(f'Pangenome and tree loaded successfully.')
         logger.info(
             f'To save the complete information of this project for breakpoint resume...')
+        merged_file_dict = OrderedDict()
+        for k, v in previous_file_dict_src.items():
+            merged_file_dict[k] = v
+        new_loaded_files = OrderedDict()
+        for strain in new_pg.strain_dict.values():
+            f_entry = file_dict.get(strain.strain_name, {})
+            merged_file_dict[strain.strain_name] = f_entry
+            new_loaded_files[strain.strain_name] = f_entry
         pickle_preprocess = PklCheck(outdir=outdir, name='preprocess')
-        pickle_preprocess.load('file_dict', main_data=file_dict)
+        pickle_preprocess.load('file_dict', main_data=merged_file_dict)
+        pickle_preprocess.load('new_input_fingerprints', main_data=fingerprint_file_dict(new_loaded_files))
+        pickle_preprocess.load('output_fingerprints', main_data=project_output_fingerprints(outdir))
+        pickle_preprocess.load(
+            'add_meta',
+            main_data=_previous_dir_provenance(previous_dir, previous_pg.strain_dict),
+        )
         pickle_preprocess.load('pangenome', main_data=pg, parameter={'orth_id': orth_id, 'para_id': para_id, 'dup_id': dup_id, 'accurate': accurate,
                                                                      'id_attr_key': id_attr_key, 'type_filter': type_filter,
                                                                      'coverage': coverage, 'AS': AS, 'AL': AL, 'LD': LD, 'retrieve': retrieve,
                                                                      'evalue': evalue, 'aligner': aligner, 'clust_method': clust_method,
-                                                                     'annot': annot, 'falen': falen})
+                                                                     'annot': annot, 'falen': falen, 'gcode': gcode, 'max_targets': max_targets})
         pickle_preprocess.load('tree', main_data=tree)
         pickle_preprocess.pickle_()
 
@@ -526,7 +650,19 @@ def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method:
                              )
 
     logger.info('Organize the results')
-    pg.init_pan_temp()
+    surviving_indices = sorted(pg.strain_dict.keys())
+    is_sparse = surviving_indices != list(range(len(surviving_indices)))
+    if is_sparse:
+        n_slots = max(surviving_indices) + 1
+        pg.one_pan = [""] * n_slots
+        pg.one_pan_symbol = [""] * n_slots
+        pg.one_pav = [0] * n_slots
+        pg.pan_array = []
+        pg.pan_array_symbol = []
+        pg.pav_array = []
+        pg.pan_attr = []
+    else:
+        pg.init_pan_temp()
 
     bar = tqdm(range(G.number_of_nodes()), unit=f" Organize",
                disable=disable, desc=tqdm_.step(-1))
@@ -536,7 +672,11 @@ def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method:
         pg.load_one_pan(pan_clust=my_pan_clust)
     bar.close()
     logger.info('Dump the gene content matrix')
-    pg.dump_csv(outdir=outdir, prefix='pgap2.partition')
+    if is_sparse:
+        from pgap2.utils.partition_minus import _dump_csv_sparse
+        _dump_csv_sparse(pg, outdir, surviving_indices, prefix='pgap2.partition')
+    else:
+        pg.dump_csv(outdir=outdir, prefix='pgap2.partition')
     logger.info('Dump the gene map graph')
     H = nx.Graph()
     H.add_nodes_from(G.nodes())
@@ -546,6 +686,12 @@ def main(indir: str, outdir: str, previous_dir: str, aligner: str, clust_method:
     pickle_G.load('graph', main_data=G)
     pickle_G.pickle_()
 
+    params.update({
+        'indir': indir, 'outdir': outdir, 'aligner': aligner,
+        'clust_method': clust_method, 'falen': falen, 'threads': threads,
+        'id_attr_key': id_attr_key, 'type_filter': type_filter,
+        'annot': annot, 'gcode': gcode, 'retrieve': retrieve, 'disable': disable,
+    })
     logger.info(
         f'To save the basic results of this project for downstream visulization...')
     pickle_basic = PklCheck(outdir=outdir, name='basic')

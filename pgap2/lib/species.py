@@ -25,6 +25,7 @@ class Species():
         self.expect_ani = ani
         self.outdir = outdir
         self.outlier_dict = {}
+        self._ani_index_strain()
         if marker_file and os.path.exists(marker_file):
             darb_strain, outgroup_strain_list = self._get_marker(marker_file)
             if darb_strain:
@@ -33,7 +34,7 @@ class Species():
                 found_darb = False
                 for strain in self.strain_dict.values():
                     if strain.strain_name == darb_strain:
-                        self.load_darb(darb_strain)
+                        self.load_darb(strain.strain_index)
                         found_darb = True
                         break
                 assert found_darb, f"Darb strain {darb_strain} not found in the strain dict"
@@ -41,7 +42,6 @@ class Species():
                 self.species_tag['outgroup_strain_list'] = outgroup_strain_list
                 logger.info(
                     f"outgroup strain list: {outgroup_strain_list} assigned from {marker_file}")
-        self._ani_index_strain()
 
     def find_outlier(self, threads):
         outlier_list = []
@@ -58,6 +58,15 @@ class Species():
                 outlier_list.append(hit.name)
                 logger.warning(
                     f"Outlier found: {hit.name} with ANI {hit.identity}")
+        darb = self.get_darb()
+        for strain in self.strain_dict:
+            if strain == darb or strain in self.ani_dict:
+                continue
+            self.ani_dict[strain] = 0.0
+            if 0.0 < self.expect_ani:
+                outlier_list.append(strain)
+                logger.warning(
+                    f"Outlier found: {strain} with no FastANI hit (ANI=0.0)")
         self.load_gene_outlier(outlier_list, 'ani')
 
     def load_genmoe_attr(self, genome_attr):
@@ -112,7 +121,8 @@ class Species():
         return self.strain_dict.keys()
 
     def has_darb(self):
-        return bool(self.species_tag['darb_strain'])
+        darb = self.species_tag['darb_strain']
+        return darb != '' and darb is not None
 
     def has_outgroup(self):
         return bool(self.species_tag['outgroup_strain_list'])

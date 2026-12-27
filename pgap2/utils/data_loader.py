@@ -1,6 +1,8 @@
+import io
 import os
 import re
 import gzip
+import hashlib
 import shutil
 import zipfile
 import tempfile
@@ -16,7 +18,7 @@ from multiprocessing import get_context
 from collections import OrderedDict, defaultdict
 
 from Bio import SeqIO
-from Bio.SeqFeature import SeqFeature, SimpleLocation
+from Bio.SeqFeature import SeqFeature, SimpleLocation, CompoundLocation
 
 from pgap2.lib.pangenome import Pangenome
 from pgap2.lib.strain import Strain
@@ -82,7 +84,8 @@ def extract_attr_from_prodigal(file):
             line = line.strip('\n')
             if re_def.match(line):
                 try:
-                    this_seq_id = re_def_id.findall(line)[0]
+                    raw_seq_id = re_def_id.findall(line)[0].strip()
+                    this_seq_id = raw_seq_id.split()[0] if raw_seq_id else raw_seq_id
                     this_seq_num = re_def_num.findall(line)[0]
                     gene_num = 0
                 except Exception:
@@ -91,7 +94,7 @@ def extract_attr_from_prodigal(file):
             elif re_cds.match(line):
                 gene_num += 1
                 strand, start, end = '', 0, 0
-                strand = -1 if re_comp.match(line) else 1
+                strand = -1 if re_comp.search(line) else 1
                 coords = re_coords.findall(line)[0]
                 start = coords[0]
                 end = coords[1]
@@ -125,15 +128,30 @@ def extract_attr_from_prodigal(file):
 def fa_parser(genome_file, strain_name, temp_out, strain_index: int, annot: bool, partial: bool = False, retrieve: bool = False, falen: int = 10, gcode: int = 11):
     logger.debug(f'Reding genome file: {genome_file}')
     in_seq_file = genome_file
-    with open(in_seq_file) as in_seq_handle:
+    if genome_file.endswith(('.gz', '.zip')):
+        decompressed = f'{temp_out}/{strain_name}.decompressed.fa'
+        with open_file(genome_file) as src, open(decompressed, 'w') as dst:
+            shutil.copyfileobj(src, dst)
+        in_seq_file = decompressed
+    with open_file(in_seq_file) as in_seq_handle:
         seq_dict = SeqIO.to_dict(SeqIO.parse(in_seq_handle, "fasta"))
 
-    safe_genome_file = shlex.quote(genome_file)
+    safe_genome_file = shlex.quote(in_seq_file)
     safe_out_file = shlex.quote(f"{temp_out}/{strain_name}.prodigal")
-    run_command(
-        f"{sfw.prodigal} -i {safe_genome_file} -o {safe_out_file}")
-    gene_dict = extract_attr_from_prodigal(
-        f'{temp_out}/{strain_name}.prodigal',)
+    total_bp = sum(len(rec.seq) for rec in seq_dict.values())
+    if total_bp > 0:
+        prodigal_gcode = int(gcode) if int(gcode) <= 25 else 11
+        if int(gcode) > 25:
+            logger.warning(
+                f"Prodigal only supports translation tables 1-25 (got {gcode}); "
+                f"using table 11 for ORF prediction and table {gcode} for translation.")
+        mode_arg = "-p meta" if total_bp < 20000 else "-p single"
+        run_command(
+            f"{sfw.prodigal} -g {prodigal_gcode} {mode_arg} -q -i {safe_genome_file} -o {safe_out_file}")
+        gene_dict = extract_attr_from_prodigal(
+            f'{temp_out}/{strain_name}.prodigal',)
+    else:
+        gene_dict = {}
 
     prot_file = f'{temp_out}/{strain_name}.prot'
     annot_file = f'{temp_out}/{strain_name}.annot'
@@ -184,12 +202,13 @@ def fa_parser(genome_file, strain_name, temp_out, strain_index: int, annot: bool
                     logger.debug(
                         f'[Skip unregular gene] {id_name} from {strain_name}: {e}')
 
+    updated_records = []
     if os.path.exists(f'{temp_out}/../../genome_index/'):  # retrieve mode
         dir_index = strain_index // 1000
         strain_index_path = f'{temp_out}/../../genome_index/{dir_index}/{strain_index}'
         os.makedirs(strain_index_path, exist_ok=True)
-        records = SeqIO.parse(genome_file, 'fasta')
-        updated_records = []
+        with open_file(in_seq_file) as fh_ref:
+            records = list(SeqIO.parse(fh_ref, 'fasta'))
         for record in records:
             if record.id in contig_name_map:
                 record.id = str(contig_name_map[record.id])
@@ -201,9 +220,10 @@ def fa_parser(genome_file, strain_name, temp_out, strain_index: int, annot: bool
         if updated_records:
             SeqIO.write(updated_records, genome_file, 'fasta')
         else:
+            open(genome_file, 'w').close()
             logger.warning(f'No contigs with valid genes for {strain_name}')
 
-    if retrieve:
+    if retrieve and updated_records:
         safe_mpi = shlex.quote(f"{strain_index_path}/ref.mpi")
         safe_genome_ref = shlex.quote(genome_file)
         run_command(
@@ -217,12 +237,13 @@ def gbf_parser(gbf_file, strain_name, temp_out, strain_index: int, annot: bool, 
 
     if annot:
         output_file = f'{temp_out}/{strain_name}.genome.fa'
-        records = SeqIO.parse(gbf_file, 'genbank')
+        with open_file(gbf_file) as gbf_handle:
+            records = list(SeqIO.parse(gbf_handle, 'genbank'))
         SeqIO.write(records, output_file, 'fasta')
         good_gene_num, bad_gene_num, annot_file, prot_file = fa_parser(genome_file=output_file, strain_name=strain_name,
                                                                        temp_out=temp_out, strain_index=strain_index, annot=True, partial=partial, falen=falen, retrieve=retrieve, gcode=gcode)
     else:
-        with open(gbf_file) as in_seq_handle:
+        with open_file(gbf_file) as in_seq_handle:
             seq_dict = SeqIO.to_dict(SeqIO.parse(in_seq_handle, "genbank"))
 
         annot_file = f'{temp_out}/{strain_name}.annot'
@@ -251,24 +272,27 @@ def gbf_parser(gbf_file, strain_name, temp_out, strain_index: int, annot: bool, 
                 for per in rec.features:
                     if per.type == read_type:
                         start = per.location.start
-                        if start in gene_order_map:
+                        while start in gene_order_map:
                             logger.debug(
                                 f"Duplicate gene start position [{start}] in [{contig_name}].")
                             start += 1
                         gene_order_map[start] = per
                 for per_pos in sorted(gene_order_map.keys()):
                     per = gene_order_map[per_pos]
-                    gene_name = per.qualifiers.get('gene', '')
-                    product_name = per.qualifiers.get('product', '')
-                    id_name = per.qualifiers.get(read_attr, '')
-                    locus_tag = per.qualifiers.get('locus_tag', '')
+                    gene_name_val = per.qualifiers.get('gene', '')
+                    product_name_val = per.qualifiers.get('product', '')
+                    id_name_val = per.qualifiers.get(read_attr, '')
+                    locus_tag_val = per.qualifiers.get('locus_tag', '')
+                    gene_name = gene_name_val[0] if isinstance(gene_name_val, list) and gene_name_val else ('' if isinstance(gene_name_val, list) else gene_name_val)
+                    product_name = product_name_val[0] if isinstance(product_name_val, list) and product_name_val else ('' if isinstance(product_name_val, list) else product_name_val)
+                    id_name = id_name_val[0] if isinstance(id_name_val, list) and id_name_val else ('' if isinstance(id_name_val, list) else id_name_val)
                     if not id_name:
-                        if locus_tag:
-                            id_name = locus_tag[0]
+                        if locus_tag_val:
+                            id_name = locus_tag_val[0] if isinstance(locus_tag_val, list) else locus_tag_val
                         elif gene_name:
                             id_name = gene_name
                         else:
-                            id_name = per.location
+                            id_name = str(per.location)
                     nucl_fa = per.extract(rec.seq)
                     try:
                         prot_fa = nucl_fa.translate(table=gcode, cds=True)
@@ -287,12 +311,13 @@ def gbf_parser(gbf_file, strain_name, temp_out, strain_index: int, annot: bool, 
                         bad_gene_num += 1
                         logger.debug(
                             f'[Skip unregular gene] {id_name} from {strain_name}: {e}')
+        updated_records = []
         if os.path.exists(f'{temp_out}/../../genome_index/'):
             dir_index = strain_index // 1000
             strain_index_path = f'{temp_out}/../../genome_index/{dir_index}/{strain_index}'
             os.makedirs(strain_index_path, exist_ok=True)
-            records = list(SeqIO.parse(gbf_file, 'genbank'))
-            updated_records = []
+            with open_file(gbf_file) as gbf_handle:
+                records = list(SeqIO.parse(gbf_handle, 'genbank'))
             for record in records:
                 if record.id in contig_name_map:
                     record.id = str(contig_name_map[record.id])
@@ -304,10 +329,11 @@ def gbf_parser(gbf_file, strain_name, temp_out, strain_index: int, annot: bool, 
             if updated_records:
                 SeqIO.write(updated_records, genome_file, 'fasta')
             else:
+                open(genome_file, 'w').close()
                 logger.warning(
                     f'No contigs with valid genes for {strain_name}')
 
-        if retrieve:
+        if retrieve and updated_records:
             safe_mpi = shlex.quote(f"{strain_index_path}/ref.mpi")
             safe_genome_ref = shlex.quote(genome_file)
             run_command(
@@ -316,25 +342,40 @@ def gbf_parser(gbf_file, strain_name, temp_out, strain_index: int, annot: bool, 
     return good_gene_num, bad_gene_num, annot_file, prot_file
 
 
+class _ZipTextHandle:
+    """Context manager wrapper keeping ZipFile open while reading text."""
+
+    def __init__(self, zip_path: str):
+        self._zf = zipfile.ZipFile(zip_path, 'r')
+        self._raw = self._zf.open(self._zf.namelist()[0], 'r')
+        self._text = io.TextIOWrapper(self._raw, encoding='utf-8')
+
+    def __iter__(self):
+        return iter(self._text)
+
+    def __getattr__(self, name):
+        return getattr(self._text, name)
+
+    def close(self):
+        try:
+            self._text.close()
+        finally:
+            self._zf.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+
 def open_file(file_name) -> IO:
-    compression_formats = {".gz": gzip.open, ".zip": zipfile.ZipFile}
-
-    file_format = None
-    for format, opener in compression_formats.items():
-        if file_name.endswith(format):
-            file_format = format
-            break
-
-    if file_format:
-        if file_format == ".gz":
-            return opener(file_name, 'rt')
-        elif file_format == ".zip":
-            with opener(file_name, 'r') as zip_file:
-                # assuming the zip file contains only one file
-                return zip_file.open(zip_file.namelist()[0], 'r')
+    if file_name.endswith(".gz"):
+        return gzip.open(file_name, 'rt', encoding='utf-8')
+    elif file_name.endswith(".zip"):
+        return _ZipTextHandle(file_name)
     else:
-        # if no compression, just open the file normally
-        return open(file_name, 'r')
+        return open(file_name, 'r', encoding='utf-8')
 
 
 def dict_to_fasta(dictionary, name_map, output_file):
@@ -355,9 +396,11 @@ def gffa_parser(gffa_file, fa_file, strain_name, temp_out, strain_index: int, an
     in_file = gffa_file
 
     if fa_file and os.path.exists(fa_file):
-        seq_dict = SeqIO.to_dict(SeqIO.parse(fa_file, "fasta"))
+        with open_file(fa_file) as fa_fh:
+            seq_dict = SeqIO.to_dict(SeqIO.parse(fa_fh, "fasta"))
     else:
-        seq_dict = SeqIO.to_dict(SeqIO.parse(gffa_file, "fasta"))
+        with open_file(gffa_file) as gff_fa_fh:
+            seq_dict = SeqIO.to_dict(SeqIO.parse(gff_fa_fh, "fasta"))
 
     if not seq_dict:
         logger.error(
@@ -404,6 +447,9 @@ def gffa_parser(gffa_file, fa_file, strain_name, temp_out, strain_index: int, an
                 if geneid is None:
                     logger.warning(
                         f'Cannot find {read_attr} in {line_list[8]}')
+                    geneid = f'pgap2_{contig_name}_{count}'
+                    if parent is None:
+                        parent = geneid
 
                 # if parent is None:
                 if read_attr.lower() != 'cds':  # for test simpan
@@ -424,8 +470,47 @@ def gffa_parser(gffa_file, fa_file, strain_name, temp_out, strain_index: int, an
                     )
                     gene_dict[contig_name][parent] = feature
 
-    keys_to_keep = set(seq_dict.keys()) & set(gene_dict.keys())
+    gff_contigs = set(gene_dict.keys())
+    seq_contigs = set(seq_dict.keys())
+    keys_to_keep = seq_contigs & gff_contigs
+    missing_contigs = gff_contigs - seq_contigs
+    if gff_contigs and not keys_to_keep:
+        missing_preview = ", ".join(sorted(missing_contigs)[:5])
+        seq_preview = ", ".join(sorted(seq_contigs)[:5])
+        msg = (
+            f"GFF and FASTA contig names do not match for strain '{strain_name}': "
+            f"none of the {len(gff_contigs)} annotated contig(s) ({missing_preview}) "
+            f"were found in FASTA contigs ({seq_preview})."
+        )
+        logger.error(msg)
+        raise ValueError(msg)
+    if missing_contigs:
+        skipped_features = sum(len(gene_dict[c]) for c in missing_contigs)
+        missing_preview = ", ".join(sorted(missing_contigs)[:5])
+        logger.warning(
+            f"Strain '{strain_name}': {len(missing_contigs)} annotated contig(s) ({missing_preview}) "
+            f"not found in FASTA; skipping {skipped_features} annotated feature(s)."
+        )
     seq_dict = {key: seq_dict[key] for key in keys_to_keep}
+
+    for contig_name, ctg_genes in gene_dict.items():
+        contig_len = len(seq_dict[contig_name].seq) if contig_name in seq_dict else 0
+        for feature in ctg_genes.values():
+            if isinstance(feature.location, CompoundLocation):
+                parts = list(feature.location.parts)
+                if len(parts) > 1 and all(p.strand == -1 for p in parts):
+                    starts_p = [int(p.start) for p in parts]
+                    ends_p = [int(p.end) for p in parts]
+                    wraps_origin = (
+                        contig_len >= 2000
+                        and min(starts_p) == 0
+                        and max(ends_p) == contig_len
+                        and (max(starts_p) - min(ends_p)) > contig_len // 2
+                    )
+                    if not wraps_origin:
+                        feature.location = CompoundLocation(
+                            sorted(parts, key=lambda p: int(p.start), reverse=True)
+                        )
 
     if annot:
         genome_fa = dict_to_fasta(
@@ -441,6 +526,10 @@ def gffa_parser(gffa_file, fa_file, strain_name, temp_out, strain_index: int, an
         contig_name_map = {}
         with open(annot_file, 'w') as annot_fh, open(prot_file, 'w') as prot_fh:
             for contig_name in gene_dict:
+                if contig_name not in seq_dict:
+                    logger.debug(
+                        f'Skipping contig {contig_name} from {strain_name}: sequence not found in FASTA')
+                    continue
                 if contig_name_out is None:
                     contig_name_out = contig_name
                     contig_index = 0
@@ -489,6 +578,7 @@ def gffa_parser(gffa_file, fa_file, strain_name, temp_out, strain_index: int, an
                         logger.debug(
                             f'[Skip unregular gene] {id_name} from {strain_name}: {e}')
 
+        genome_file = None
         if os.path.exists(f'{temp_out}/../../genome_index/'):
             dir_index = strain_index // 1000
             strain_index_path = f'{temp_out}/../../genome_index/{dir_index}/{strain_index}'
@@ -496,7 +586,7 @@ def gffa_parser(gffa_file, fa_file, strain_name, temp_out, strain_index: int, an
             genome_file = dict_to_fasta(
                 seq_dict, contig_name_map, f'{strain_index_path}/ref.fa')
 
-        if retrieve:
+        if retrieve and genome_file and os.path.exists(genome_file) and os.path.getsize(genome_file) > 0:
             safe_mpi = shlex.quote(f"{strain_index_path}/ref.mpi")
             safe_genome_ref = shlex.quote(genome_file)
             run_command(
@@ -558,7 +648,34 @@ def process_file(file_pair):
     return prot_lines, annot_lines
 
 
-def file_parser(indir, outdir, annot, threads: int,  disable: bool = False, id_attr_key: str = 'ID', type_filter: str = 'CDS', retrieve: bool = False, falen: int = 11, gcode: int = 11, prefix='partition', start_index: int = 0, run_type: str = 'total') -> Pangenome:
+def filter_file_dict(file_dict: dict, annot: bool, warn: bool = False) -> OrderedDict:
+    """Filter a strain_name -> {fmt: path} mapping to entries parseable under ``annot``."""
+    valid_file_dict = OrderedDict()
+    for strain_name, fdict in (file_dict or {}).items():
+        if 'gbf' in fdict or 'gff' in fdict or (('fa' in fdict) and annot):
+            valid_file_dict[strain_name] = fdict
+        elif warn:
+            logger.warning(
+                f'Skip because [{strain_name}] is not recognized.')
+            logger.error(
+                f'PGAP2 can only understand gff, fa, gbf file')
+    return valid_file_dict
+
+
+def file_parser(indir, outdir, annot, threads: int,  disable: bool = False, id_attr_key: str = 'ID', type_filter: str = 'CDS', retrieve: bool = False, falen: int = 11, gcode: int = 11, prefix='partition', start_index: int = 0, run_type: str = 'total', file_dict: dict = None) -> Pangenome:
+    if file_dict is None:
+        file_dict = get_file_dict(indir)
+
+    file_dict = filter_file_dict(file_dict, annot=annot, warn=True)
+
+    pg = Pangenome(outdir=outdir, threads=threads,
+                   gcode=gcode, disable=disable)
+
+    if not file_dict:
+        logger.warning(
+            f'No valid input files found; skipping write of {outdir}/{run_type}.involved_prot.fa and {outdir}/{run_type}.involved_annot.tsv to preserve any existing files.')
+        return pg
+
     temp_out = tempfile.mkdtemp(dir=outdir)
     if retrieve or prefix == 'preprocess':
         genome_index_path = f'{outdir}/genome_index'
@@ -576,10 +693,6 @@ def file_parser(indir, outdir, annot, threads: int,  disable: bool = False, id_a
                 logger.info(
                     f"Error creating folder '{genome_index_path}': {e}")
 
-    file_dict = get_file_dict(indir)
-
-    pg = Pangenome(outdir=outdir, threads=threads,
-                   gcode=gcode, disable=disable)
     logger.debug(f'Sequence extraction in {temp_out}')
 
     bar = tqdm(range(len(file_dict)),
@@ -587,61 +700,72 @@ def file_parser(indir, outdir, annot, threads: int,  disable: bool = False, id_a
 
     total_gene_num = 0
     per_file_list = []
+    parsed_records = []
 
     with get_context('fork').Pool(processes=threads, initializer=set_logger, initargs=(logger,)) as p:
         total_bad_gene_num = 0
-        for good_gene_num, bad_gene_num, strain_name, strain_index, annot_file, prot_file in p.imap_unordered(partial(pool_file_parser, falen=falen, retrieve=retrieve, annot=annot, temp_out=temp_out, gcode=gcode, id_attr_key=id_attr_key, type_filter=type_filter), enumerate(file_dict.items(), start=start_index)):
-            if bad_gene_num is None:
+        for result_item in p.imap_unordered(partial(pool_file_parser, falen=falen, retrieve=retrieve, annot=annot, temp_out=temp_out, gcode=gcode, id_attr_key=id_attr_key, type_filter=type_filter), enumerate(file_dict.items(), start=start_index)):
+            if result_item[1] is None:
                 continue
-            if bad_gene_num > 0:
-                logger.warning(
-                    f'{strain_name} invalid gene count: {bad_gene_num}')
-            if sum(good_gene_num) == 0:
-                logger.warning(
-                    f'{strain_name} has no valid gene. Try using -r to retrieve it.')
-            per_file_list.append((annot_file, prot_file))
-            total_bad_gene_num += bad_gene_num
-            strain = Strain(strain_name=strain_name,
-                            strain_index=strain_index,
-                            bed_gene_num=bad_gene_num,
-                            gene_num=good_gene_num)
-            total_gene_num += sum(good_gene_num)
-            pg.load_strain(
-                strain=strain)
+            parsed_records.append(result_item)
             bar.update()
         bar.close()
 
-        logger.info(f'Total loaded gene count: {total_gene_num}')
-        pg.total_gene_num = total_gene_num
-        if total_bad_gene_num > 0:
-            logger.info(
-                f'Total invalid gene count: {total_bad_gene_num}')
-            logger.info(f'Check all record in log file: {outdir}/{prefix}.log')
+    # Sort by strain_index so pg.strain_dict, total.involved_prot.fa, and
+    # total.involved_annot.tsv are 100% deterministic regardless of thread count.
+    parsed_records.sort(key=lambda r: r[3])
+    for good_gene_num, bad_gene_num, strain_name, strain_index, annot_file, prot_file in parsed_records:
+        if bad_gene_num > 0:
+            logger.warning(
+                f'{strain_name} invalid gene count: {bad_gene_num}')
+        if sum(good_gene_num) == 0:
+            logger.warning(
+                f'{strain_name} has no valid gene. Try using -r to retrieve it.')
+        per_file_list.append((annot_file, prot_file))
+        total_bad_gene_num += bad_gene_num
+        strain = Strain(strain_name=strain_name,
+                        strain_index=strain_index,
+                        bed_gene_num=bad_gene_num,
+                        gene_num=good_gene_num)
+        total_gene_num += sum(good_gene_num)
+        pg.load_strain(strain=strain)
 
-    logger.info(f'Writing the total involved gene and annotation...')
-    batch_size = 1000
-    for i in range(0, len(per_file_list), batch_size):
-        batch = per_file_list[i:i + batch_size]
+    logger.info(f'Total loaded gene count: {total_gene_num}')
+    pg.total_gene_num = total_gene_num
+    if total_bad_gene_num > 0:
+        logger.info(
+            f'Total invalid gene count: {total_bad_gene_num}')
+        logger.info(f'Check all record in log file: {outdir}/{prefix}.log')
 
-        with open(f'{outdir}/{run_type}.involved_prot.fa', 'a') as prot_fh, open(f'{outdir}/{run_type}.involved_annot.tsv', 'a') as annot_fh:
-            if i == 0:  # Write header only once
-                annot_fh.write(
-                    f'#Gene_index\tStrain\tContig\tLocation\tLength\tGene_ID\tGene_name\tProduct_name\tNucleotide_sequence\tProtein_sequence\n')
+    if per_file_list:
+        logger.info(f'Writing the total involved gene and annotation...')
+        prot_out_path = f'{outdir}/{run_type}.involved_prot.fa'
+        annot_out_path = f'{outdir}/{run_type}.involved_annot.tsv'
+        with open(prot_out_path, 'w') as prot_fh, open(annot_out_path, 'w') as annot_fh:
+            annot_fh.write(
+                f'#Gene_index\tStrain\tContig\tLocation\tLength\tGene_ID\tGene_name\tProduct_name\tNucleotide_sequence\tProtein_sequence\n')
+        batch_size = 1000
+        for i in range(0, len(per_file_list), batch_size):
+            batch = per_file_list[i:i + batch_size]
 
-            for annot_file, prot_file in tqdm(batch, unit=' strain', desc=tqdm_.step(1), disable=disable):
-                with open(prot_file) as fh:
-                    # prot_lines.extend(fh.readlines())
-                    for line in fh:
-                        prot_fh.write(line)
-                with open(annot_file) as fh:
-                    # annot_lines.extend(fh.readlines())
-                    for line in fh:
-                        annot_fh.write(line)
+            with open(prot_out_path, 'a') as prot_fh, open(annot_out_path, 'a') as annot_fh:
+                for annot_file, prot_file in tqdm(batch, unit=' strain', desc=tqdm_.step(1), disable=disable):
+                    with open(prot_file) as fh:
+                        # prot_lines.extend(fh.readlines())
+                        for line in fh:
+                            prot_fh.write(line)
+                    with open(annot_file) as fh:
+                        # annot_lines.extend(fh.readlines())
+                        for line in fh:
+                            annot_fh.write(line)
 
-    logger.info(
-        f'Check the total involved protein sequence in {outdir}/{run_type}.involved_prot.fa')
-    logger.info(
-        f'Check the total annotation in {outdir}/{run_type}.involved_annot.tsv')
+        logger.info(
+            f'Check the total involved protein sequence in {outdir}/{run_type}.involved_prot.fa')
+        logger.info(
+            f'Check the total annotation in {outdir}/{run_type}.involved_annot.tsv')
+    else:
+        logger.warning(
+            f'No valid strains were parsed; skipping write of {outdir}/{run_type}.involved_prot.fa and {outdir}/{run_type}.involved_annot.tsv to preserve any existing files.')
     shutil.rmtree(temp_out)  # clean up the temporary directory
 
     return pg
@@ -685,3 +809,111 @@ def get_file_dict(indir):
     # sort and put it into the OrderedDict
     file_dict = OrderedDict(sorted(file_dict.items(), key=lambda x: x[0]))
     return file_dict
+
+
+def normalize_file_dict(file_dict: dict) -> dict:
+    """Return a canonical strain_name -> {fmt: realpath} mapping for cache validation."""
+    normalized = {}
+    for strain_name, fdict in (file_dict or {}).items():
+        if isinstance(fdict, dict):
+            normalized[strain_name] = {
+                fmt: os.path.realpath(path) for fmt, path in fdict.items()
+            }
+        else:
+            normalized[strain_name] = fdict
+    return normalized
+
+
+def file_content_digest(path: str) -> tuple:
+    """Return (realpath, size, sha256) for cache integrity checks."""
+    real = os.path.realpath(path)
+    if not os.path.isfile(real):
+        return (real, None, None)
+    h = hashlib.sha256()
+    size = 0
+    with open(real, 'rb') as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            h.update(chunk)
+    return (real, size, h.hexdigest())
+
+
+def fingerprint_file_dict(file_dict: dict) -> dict:
+    """Return strain_name -> {fmt: (realpath, size, sha256)} for all input files."""
+    fp = {}
+    for strain_name, fdict in (file_dict or {}).items():
+        if isinstance(fdict, dict):
+            fp[strain_name] = {
+                fmt: file_content_digest(path) for fmt, path in fdict.items()
+            }
+        else:
+            fp[strain_name] = fdict
+    return fp
+
+
+def project_output_fingerprints(outdir: str) -> dict:
+    """Content-only (size, sha256) digests of paired summary files inside ``outdir``."""
+    return {
+        'prot': file_content_digest(os.path.join(outdir, 'total.involved_prot.fa'))[1:],
+        'annot': file_content_digest(os.path.join(outdir, 'total.involved_annot.tsv'))[1:],
+    }
+
+
+def rebind_cached_project(
+    pg: Pangenome,
+    tree,
+    outdir: str,
+    aligner: str,
+    threads: int,
+    disable: bool,
+    need_genome_index: bool = False,
+    need_mpi: bool = False,
+) -> bool:
+    """Rebind cached ``pg`` and ``tree`` file paths/settings to ``outdir``.
+
+    Returns ``False`` if any required local artifact in ``outdir`` is missing so
+    the caller rebuilds cleanly instead of reading/writing a stale source dir.
+    """
+    local_annot = os.path.join(outdir, 'total.involved_annot.tsv')
+    local_prot = os.path.join(outdir, 'total.involved_prot.fa')
+    if not (os.path.isfile(local_annot) and os.path.isfile(local_prot)):
+        logger.warning(
+            f'Cached preprocess.pkl in {outdir} is missing local total.involved_annot.tsv or total.involved_prot.fa; rebuilding.')
+        return False
+
+    candidates = []
+    prev_aln = getattr(tree, 'alignment_result', None) or ''
+    if prev_aln:
+        candidates.append(os.path.join(outdir, os.path.basename(prev_aln)))
+    candidates.append(os.path.join(outdir, f'{aligner}.filtered.result'))
+    local_align = next((p for p in candidates if os.path.isfile(p)), None)
+    if local_align is None:
+        logger.warning(
+            f'Cached preprocess.pkl in {outdir} is missing local filtered alignment result; rebuilding.')
+        return False
+
+    if need_genome_index or need_mpi:
+        for idx in pg.strain_dict:
+            sdir = os.path.join(outdir, 'genome_index', str(int(idx) // 1000), str(idx))
+            ref_fa = os.path.join(sdir, 'ref.fa')
+            ref_mpi = os.path.join(sdir, 'ref.mpi')
+            if not os.path.isfile(ref_fa):
+                logger.warning(
+                    f'Cached preprocess.pkl in {outdir} is missing {ref_fa}; rebuilding.')
+                return False
+            if need_mpi and os.path.getsize(ref_fa) > 0 and not os.path.isfile(ref_mpi):
+                run_command(
+                    f"{shlex.quote(sfw.miniprot)} -t 1 -d {shlex.quote(ref_mpi)} {shlex.quote(ref_fa)}")
+
+    pg.outdir = outdir
+    pg.threads = threads
+    pg.disable_tqdm = disable
+    pg.annot_file = local_annot
+    pg.prot_file = local_prot
+    tree.alignment_result = local_align
+    if getattr(tree, 'mcl_result', None):
+        tree.mcl_result = os.path.join(outdir, os.path.basename(tree.mcl_result))
+    return True

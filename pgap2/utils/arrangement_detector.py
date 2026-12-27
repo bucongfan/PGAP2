@@ -96,16 +96,17 @@ def merge_by_synteny(G: nx.Graph, pg: Pangenome, tree: Tree, context_sim: float,
 
     use_guide = guide_dict is not None
 
-    for _, nodes in tqdm(tree.root_leaf.items(), unit=' node', desc=tqdm_.step(step=step), disable=pg.disable_tqdm):
+    for root_key in tqdm(sorted(tree.root_leaf.keys()), unit=' node', desc=tqdm_.step(step=step), disable=pg.disable_tqdm):
+        nodes = tree.root_leaf[root_key]
         if len(nodes) == 1:
             continue
-        exists_nodes = [_ for _ in nodes if G.has_node(_)]
+        exists_nodes = sorted((_ for _ in nodes if G.has_node(_)), key=str)
 
         # --- Guide fast path: skip pairwise search for all-old-gene groups ---
         if use_guide and all(not G.nodes[n].get('has_new', False) for n in exists_nodes):
             cluster_groups = defaultdict(list)
             for n in exists_nodes:
-                for m in G.nodes[n]['members']:
+                for m in sorted(G.nodes[n]['members'], key=str):
                     c = guide_dict.get(m)
                     if c is not None:
                         cluster_groups[c].append(n)
@@ -115,7 +116,7 @@ def merge_by_synteny(G: nx.Graph, pg: Pangenome, tree: Tree, context_sim: float,
                 alive = [n for n in unique_nodes if G.has_node(n)]
                 if len(alive) < 2:
                     continue
-                target = max(alive, key=lambda x: G.nodes[x]['length'])
+                target = min(alive, key=lambda x: (-G.nodes[x]['length'], str(x)))
                 G = merge_node(G, pg, tree, alive, target=target)
                 for v in alive:
                     if v != target and pg.retrieve:
@@ -142,7 +143,7 @@ def merge_by_synteny(G: nx.Graph, pg: Pangenome, tree: Tree, context_sim: float,
             continue
 
         sored_need_merge_nodes = sorted(
-            need_merge_nodes.items(), key=lambda x: x[1], reverse=True)
+            need_merge_nodes.items(), key=lambda x: (-x[1], str(x[0][0]), str(x[0][1])))
         split_clust_map = {_: _ for _ in exists_nodes}
         chacned_result = {}
         for clust_pair, lca in sored_need_merge_nodes:
@@ -173,12 +174,14 @@ def merge_by_synteny(G: nx.Graph, pg: Pangenome, tree: Tree, context_sim: float,
                     flag = True
 
             if not flag:
+                merged_via_dup = False
                 if (not pg.exhaust_orth) and (lca >= tree.dup_id):
                     clust_a_real_repre = tree.get_unsplit_repre(
                         G.nodes[clust_a]['repre_nodes'])
                     clust_b_real_repre = tree.get_unsplit_repre(
                         G.nodes[clust_b]['repre_nodes'])
                     if set(clust_a_real_repre).intersection(set(clust_b_real_repre)):
+                        merged_via_dup = True
                         if not ins:
                             need_merge = True
                         else:
@@ -188,10 +191,8 @@ def merge_by_synteny(G: nx.Graph, pg: Pangenome, tree: Tree, context_sim: float,
                                 need_merge = False
                             else:
                                 need_merge = True
-                    else:
-                        need_merge = False
 
-                else:
+                if not merged_via_dup:
                     sim = get_similarity(tree.get_context(clust_a, flank=flank), tree.get_context(
                         clust_b, flank=flank))
                     if sim <= context_sim:
@@ -203,8 +204,12 @@ def merge_by_synteny(G: nx.Graph, pg: Pangenome, tree: Tree, context_sim: float,
                 chacned_result[(clust_b, clust_a)] = (v_i, u_i, need_merge)
 
             if need_merge:
-                clust_a, clust_b = (clust_a, clust_b) if G.nodes[clust_a][
-                    'length'] > G.nodes[clust_b]['length'] else (clust_b, clust_a)
+                if (G.nodes[clust_a]['length'] > G.nodes[clust_b]['length']
+                        or (G.nodes[clust_a]['length'] == G.nodes[clust_b]['length']
+                            and str(clust_a) <= str(clust_b))):
+                    clust_a, clust_b = clust_a, clust_b
+                else:
+                    clust_a, clust_b = clust_b, clust_a
                 G = merge_node(G, pg, tree, [clust_a, clust_b], target=clust_a)
                 split_clust_map[clust_b] = clust_a
                 if pg.retrieve:

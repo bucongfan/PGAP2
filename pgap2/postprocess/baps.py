@@ -168,7 +168,7 @@ def baps_cmd(subparser: _SubParsersAction):
                                        10. Population structure analysis using fastbaps.
                                        ''', type=int, choices=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     subparser_postprocess.add_argument(
-        '--add_paras', action='append', help='Add additional parameters in the step. Format like "Step number:Parameters.", such as: 7:--kappa 4.232')
+        '--add_paras', action='append', help='Add additional parameters in the step. Format like "Step number:Parameters.", such as: 7:-kappa 4.232')
     subparser_postprocess.add_argument(
         '--no-partition', dest='no_partition', required=False, action='store_true', default=False,
         help='Do not generate the partition model file (core_gene_alignment.partitions) during concatenation')

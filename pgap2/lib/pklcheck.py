@@ -1,6 +1,8 @@
 from loguru import logger
 import numpy as np
+import os
 import pickle
+import tempfile
 
 """
 
@@ -39,14 +41,26 @@ class PklCheck():
             self.parameter.update(parameter)
 
     def pickle_(self):
-        logger.info(f'Pickle the data to {self.outdir}/{self.name}.pkl')
+        target_path = f'{self.outdir}/{self.name}.pkl'
+        logger.info(f'Pickle the data to {target_path}')
         for k in self.main_data.keys():
             logger.info(f'Object: {k}')
         logger.info('-----------------')
         for k, v in self.parameter.items():
             logger.info(f'Key: {k} = {v}')
-        with open(f'{self.outdir}/{self.name}.pkl', 'wb') as f:
-            pickle.dump(self, f)
+        os.makedirs(self.outdir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f'.{self.name}_', suffix='.pkl.tmp', dir=self.outdir)
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                pickle.dump(self, f)
+            os.replace(tmp_path, target_path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+
+    OPTIONAL_COMPAT_KEYS = {'gcode', 'max_targets'}
 
     def decode(self, **kwargs):
         all_keys = set(self.parameter.keys())
@@ -67,16 +81,25 @@ class PklCheck():
                     logger.warning(
                         f'The parameter {k} is not the same as previous data: {value1} vs {value2}')
                     return False
+            elif k in self.OPTIONAL_COMPAT_KEYS:
+                logger.warning(
+                    f'Legacy pkl does not record parameter [{k}]; invalidating cache to regenerate cleanly')
+                return False
             else:
                 logger.warning(
                     f'Cannot find the paramenter [{k}] in previous data')
                 raise ValueError(
                     f'Cannot find the paramenter [{k}] in previous data')
+        remaining_required = all_keys - self.OPTIONAL_COMPAT_KEYS
+        if remaining_required:
+            logger.warning(
+                f'The following keys are not used in the decode process: {remaining_required}')
+            raise ValueError(
+                f'The following keys are not used in the decode process: {remaining_required}. Tell me in the github issue')
         if all_keys:
             logger.warning(
-                f'The following keys are not used in the decode process: {all_keys}')
-            raise ValueError(
-                f'The following keys are not used in the decode process: {all_keys}. Tell me in the github issue')
+                f'Cached pkl contains unverified parameters {all_keys}; invalidating cache to regenerate cleanly')
+            return False
         return True
 
     def data_dump(self, name):

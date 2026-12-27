@@ -38,6 +38,12 @@ class Tree(nx.DiGraph):
         self.removed_nodes = set()
         self.distance_graph = nx.Graph()
         self.orth_identity_tree = nx.DiGraph()
+        # Separate physical genomic order from unique numeric gene IDs for
+        # contigs that receive retrieved genes (populated lazily).
+        self.retrieved_genes = set()
+        self._contig_retrieved_coords = defaultdict(dict)
+        self.contig_order = {}
+        self.gene_pos = {}
 
     def load_expect_identity(self, expect_identity):
         self.expect_identity = expect_identity
@@ -60,7 +66,11 @@ class Tree(nx.DiGraph):
             return
         else:
             self.distance_graph = distance_graph
-            for root_i, compnent in enumerate(nx.connected_components(distance_graph)):
+            comps = sorted(
+                (sorted(comp, key=str) for comp in nx.connected_components(distance_graph)),
+                key=lambda c: str(c[0]) if c else "",
+            )
+            for root_i, compnent in enumerate(comps):
                 for leaf in compnent:
                     self.leaf_root[leaf] = root_i
 
@@ -117,22 +127,106 @@ class Tree(nx.DiGraph):
     def load_dup_id(self, dup_id=0.99):
         self.dup_id = dup_id
 
+    def register_retrieved_genes(self, contig_key: str, retrieved_coords: dict, orig_gene_starts: list):
+        """Record physical genomic starts of retrieved genes on ``contig_key``
+        so :meth:`get_context` walks true physical neighbors instead of numeric IDs.
+        """
+        if not retrieved_coords:
+            return
+        if not hasattr(self, 'retrieved_genes'):
+            self.retrieved_genes = set()
+        if not hasattr(self, '_contig_retrieved_coords'):
+            self._contig_retrieved_coords = defaultdict(dict)
+        if not hasattr(self, 'contig_order'):
+            self.contig_order = {}
+        if not hasattr(self, 'gene_pos'):
+            self.gene_pos = {}
+
+        for rgid, rstart in retrieved_coords.items():
+            self.retrieved_genes.add(rgid)
+            self._contig_retrieved_coords[contig_key][rgid] = rstart
+
+        entries = []
+        for idx, item in enumerate(orig_gene_starts):
+            if isinstance(item, tuple) and len(item) == 2:
+                coord, gid = item
+                suffix = gid.rsplit(':', 1)[-1]
+                order_idx = int(suffix) if suffix.isdigit() else idx
+                entries.append((coord, 0, order_idx, gid))
+            else:
+                entries.append((item, 0, idx, f'{contig_key}:{idx}'))
+        for rgid, rstart in self._contig_retrieved_coords[contig_key].items():
+            suffix = rgid.rsplit(':', 1)[-1]
+            entries.append((rstart, 1, int(suffix) if suffix.isdigit() else 0, rgid))
+        entries.sort()
+
+        ordered = [e[3] for e in entries]
+        self.contig_order[contig_key] = ordered
+        for pos, gid in enumerate(ordered):
+            self.gene_pos[gid] = pos
+
     def get_context(self, gene, flank=10):
         '''
         Get the context of a gene, returning 'flank' unique ancestors for both upstream and downstream,
         unless the gene sequence ends.
         '''
         if '_' in gene:
-            strain_index, contig_index, gene_index = gene.split('_')[
-                1].split(':')
+            raw_gene = gene.split('_')[1]
         else:
-            strain_index, contig_index, gene_index = gene.split(':')
+            raw_gene = gene
+        strain_index, contig_index, gene_index = raw_gene.split(':')
+        contig_key = f'{strain_index}:{contig_index}'
 
         # unique ancestor sets for upstream and downstream
         unique_ancestors_up = set()
         unique_ancestors_down = set()
 
         context = []
+
+        contig_order = getattr(self, 'contig_order', None)
+        gene_pos = getattr(self, 'gene_pos', None)
+        retrieved_genes = getattr(self, 'retrieved_genes', None)
+
+        ordered = contig_order.get(contig_key) if contig_order else None
+        if ordered is not None and gene_pos is not None and raw_gene in gene_pos:
+            pos = gene_pos[raw_gene]
+            i = 1
+            has_upper = True
+            has_lower = True
+            while has_upper or has_lower:
+                upper_pos = pos - i
+                lower_pos = pos + i
+
+                if has_upper and upper_pos >= 0:
+                    upper_g = ordered[upper_pos]
+                    if upper_g in self.member_leaf:
+                        ancestor = self.ancestor(self.member_leaf[upper_g])
+                        if ancestor not in context:
+                            unique_ancestors_up.add(ancestor)
+                            context.append(ancestor)
+                            if len(unique_ancestors_up) == flank:
+                                has_upper = False
+                    else:
+                        has_upper = False
+                else:
+                    has_upper = False
+
+                if has_lower and lower_pos < len(ordered):
+                    lower_g = ordered[lower_pos]
+                    if lower_g in self.member_leaf:
+                        ancestor = self.ancestor(self.member_leaf[lower_g])
+                        if ancestor not in context:
+                            unique_ancestors_down.add(ancestor)
+                            context.append(ancestor)
+                            if len(unique_ancestors_down) == flank:
+                                has_lower = False
+                    else:
+                        has_lower = False
+                else:
+                    has_lower = False
+
+                i += 1
+            return context
 
         i = 1  # begin with the first gene index
         gene_index = int(gene_index)
@@ -149,7 +243,8 @@ class Tree(nx.DiGraph):
             lower_g = f'{strain_index}:{contig_index}:{lower_gene_index}'
 
             # check upper gene ancestor
-            if has_upper and upper_g in self.member_leaf:
+            if (has_upper and upper_g in self.member_leaf
+                    and (not retrieved_genes or upper_g not in retrieved_genes)):
                 ancestor = self.ancestor(self.member_leaf[upper_g])
                 if ancestor not in context:
                     unique_ancestors_up.add(ancestor)
@@ -160,7 +255,8 @@ class Tree(nx.DiGraph):
                 has_upper = False
 
             # check lower gene ancestor
-            if has_lower and lower_g in self.member_leaf:
+            if (has_lower and lower_g in self.member_leaf
+                    and (not retrieved_genes or lower_g not in retrieved_genes)):
                 ancestor = self.ancestor(self.member_leaf[lower_g])
                 if ancestor not in context:
                     unique_ancestors_down.add(ancestor)

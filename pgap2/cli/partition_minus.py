@@ -22,6 +22,9 @@ def launch(args: argparse.Namespace):
 
 
 def minus_portal(args):
+    if os.path.realpath(args.outdir) == os.path.realpath(args.prev_dir):
+        raise ValueError(
+            "Output directory (--outdir) must be different from --prev_dir to avoid overwriting input files.")
     set_verbosity_level(args.outdir, args.verbose,
                         args.debug, 'partition')
 
@@ -36,10 +39,16 @@ def minus_portal(args):
         params = basic.params
 
     retrieve = params.get('retrieve', False)
+    aligner = params.get('aligner', 'diamond')
 
     if retrieve:
         sfw.check_dependency("miniprot")
         sfw.check_dependency("seqtk")
+        if aligner == 'diamond':
+            sfw.check_dependency("diamond")
+        elif aligner in ('blastp', 'blast'):
+            sfw.check_dependency("blastp")
+            sfw.check_dependency("makeblastdb")
         tqdm_.set_total_step(12)
     else:
         tqdm_.set_total_step(7)

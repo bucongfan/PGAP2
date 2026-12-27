@@ -45,10 +45,31 @@ def main(pav_file: str, outdir: str, nodraw: bool, threads: int = 1, disable: bo
     pav = pd.read_csv(pav_file, sep=sep, index_col=0)
     is_number = is_numeric_pd(pav)
     if not is_number:
+        has_literal_zero = any(
+            (isinstance(v, (int, float)) and not pd.isna(v) and float(v) == 0.0)
+            or (isinstance(v, str) and v.strip() == '0')
+            for v in pav.values.flatten()
+        )
+        if has_literal_zero:
+            msg = (
+                f"Ambiguous PAV matrix in {pav_file}: contains both literal '0' copy-number "
+                f"cells and non-numeric entries. Provide either a numeric copy-number table "
+                f"or a gene-ID table with empty cells for absence."
+            )
+            logger.error(msg)
+            raise ValueError(msg)
         logger.warning(
             'The pav matrix contains non-numeric values, counting the number of ";" in each cell')
-        pav = pav.applymap(lambda x: 0 if pd.isna(x)
-                           else len(str(x).split(';')))
+        map_fn = pav.map if hasattr(pav, 'map') else pav.applymap
+        pav = map_fn(
+            lambda x: 0 if pd.isna(x) or not str(x).strip()
+            else len([g for g in str(x).split(';') if g.strip()]))
+    else:
+        map_fn = pav.map if hasattr(pav, 'map') else pav.applymap
+        pav = map_fn(
+            lambda x: 0 if pd.isna(x) or (isinstance(x, str) and not x.strip())
+            else pd.to_numeric(x.strip() if isinstance(x, str) else x)
+        )
 
     pan_profile, new_clusters = get_rarefaction(
         pav, outdir, disable=disable, threads=threads, S=S, N=N, R=R, K=K, method=method)
@@ -96,7 +117,7 @@ def main(pav_file: str, outdir: str, nodraw: bool, threads: int = 1, disable: bo
 def launch(args: argparse.Namespace):
     outdir = os.path.abspath(args.outdir)
     if not os.path.exists(outdir):
-        os.mkdir(outdir)
+        os.makedirs(outdir, exist_ok=True)
     tqdm_.set_total_step(1)
     assert os.path.exists(
         f'{args.pav}'), logger.error(f'pav file not found: {args.pav}')
